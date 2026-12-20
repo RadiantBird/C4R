@@ -10,6 +10,15 @@ namespace c4r {
 enum class NodeType {
     Program,
     NamespaceDefinition,
+    ClassDefinition,
+    StructDefinition,
+    EnumDefinition,
+    EnumMember,
+    AccessRule,
+    ConstructorDefinition,
+    DestructorDefinition,
+    MemberAccess,
+    MethodCall,
     FunctionDefinition,
     FunctionExpression,
     FunctionCall,
@@ -35,6 +44,8 @@ enum class NodeType {
     Identifier
 };
 
+enum class AccessLevel { Default, Public, Private, Friend, Foe };
+
 struct ASTNode {
     NodeType type;
     Token token;
@@ -46,6 +57,9 @@ struct ASTNode {
     std::vector<Token> typeParameters;
     std::vector<std::shared_ptr<TypeInfo>> typeArguments;
     std::vector<Token> qualifiers;
+    AccessLevel access = AccessLevel::Default;
+    bool functionEnum = false;
+    std::unique_ptr<ASTNode> receiver;
 };
 
 } // namespace c4r

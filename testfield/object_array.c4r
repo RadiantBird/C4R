@@ -1,0 +1,21 @@
+mut int destroyed = 0;
+
+struct Item {
+    int value;
+    Item(int n) {
+        value = n;
+    }
+    ~Item() {
+        destroyed += 1;
+    }
+}
+
+int main() {
+    {
+        Array<Item, 2> items = {Item(10), Item(30)};
+        if (items[0].value + items[1].value != 40) {
+            return 0;
+        }
+    }
+    return destroyed + 40;
+}

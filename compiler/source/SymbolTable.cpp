@@ -10,7 +10,7 @@ NamespaceScope& SymbolTable::root() {
     return root_;
 }
 
-NamespaceScope* SymbolTable::declareNamespace(NamespaceScope& scope, const Token& name) {
+NamespaceScope* SymbolTable::declareNamespace(NamespaceScope& scope, const Token& name, AccessLevel access) {
     if (scope.symbols.contains(name.text)) {
         return nullptr;
     }
@@ -19,8 +19,23 @@ NamespaceScope* SymbolTable::declareNamespace(NamespaceScope& scope, const Token
         child = std::make_unique<NamespaceScope>();
         child->name = name.text;
         child->parent = &scope;
+        child->access = access;
     }
     return child.get();
+}
+
+NamespaceScope* SymbolTable::declareType(NamespaceScope& scope, const ASTNode& declaration) {
+    if (!declare(scope, declaration.token, SymbolKind::Type, declaration)) {
+        return nullptr;
+    }
+    auto child = std::make_unique<NamespaceScope>();
+    child->name = declaration.token.text;
+    child->parent = &scope;
+    child->access = declaration.access;
+    child->declaration = &declaration;
+    auto result = child.get();
+    scope.namespaces.emplace(child->name, std::move(child));
+    return result;
 }
 
 std::string SymbolTable::irName(const NamespaceScope& scope, const std::string& name) {
@@ -42,11 +57,37 @@ const Symbol* SymbolTable::declare(NamespaceScope& scope, const Token& name, Sym
     if (scope.namespaces.contains(name.text) || scope.symbols.contains(name.text)) {
         return nullptr;
     }
-    auto [it, inserted] = scope.symbols.emplace(name.text, Symbol{kind, &declaration, irName(scope, name.text)});
+    auto [it, inserted] = scope.symbols.emplace(name.text, Symbol{kind, &declaration, irName(scope, name.text), declaration.access, &scope});
     if (!inserted) {
         return nullptr;
     }
     return &it->second;
+}
+
+bool SymbolTable::allows(const NamespaceScope& owner, AccessLevel access, const NamespaceScope& requester) const {
+    for (auto scope = &requester; scope; scope = scope->parent) {
+        auto rule = owner.accessRules.find(scope->name);
+        if (rule != owner.accessRules.end()) {
+            const Symbol* target = lookup(owner, {}, Token{Identifier, scope->name, 0, 0});
+            if (target && target->declaration == scope->declaration) {
+                if (rule->second == AccessLevel::Foe) { return false; }
+                if (rule->second == AccessLevel::Friend) { return true; }
+            }
+        }
+        if (scope == &owner) {
+            return true;
+        }
+    }
+    return access != AccessLevel::Private;
+}
+
+bool SymbolTable::accessible(const Symbol& symbol, const NamespaceScope& requester) const {
+    if (!symbol.owner) { return true; }
+    if (!allows(*symbol.owner, symbol.access, requester)) { return false; }
+    for (auto scope = symbol.owner; scope->parent; scope = scope->parent) {
+        if (!allows(*scope->parent, scope->access, requester)) { return false; }
+    }
+    return true;
 }
 
 const Symbol* SymbolTable::lookup(const NamespaceScope& scope, const std::vector<Token>& qualifiers, const Token& name) const {

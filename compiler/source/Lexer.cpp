@@ -126,10 +126,10 @@ std::vector<Token> Lexer::tokenize() const {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
     };
     const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-    constexpr std::array<std::string_view, 18> keywords = {
+    constexpr std::array<std::string_view, 25> keywords = {
         "bool", "true", "false", "int", "void", "mut", "const", "static",
         "auto", "var", "let", "function", "return", "if", "else", "while",
-        "capture", "namespace"
+        "capture", "namespace", "class", "struct", "enum", "public", "private", "friend", "foe"
     };
     const auto is_whitespace = [](char c) {
         return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
@@ -180,6 +180,21 @@ std::vector<Token> Lexer::tokenize() const {
             type = Character;
         }
         else if (is_digit(c)) {
+            if (c == '0' && pos + 1 < source_.size() && (source_[pos + 1] == 'x' || source_[pos + 1] == 'X')) {
+                advance();
+                advance();
+                std::size_t digits = pos;
+                while (pos < source_.size() && ((source_[pos] >= '0' && source_[pos] <= '9') ||
+                       (source_[pos] >= 'a' && source_[pos] <= 'f') || (source_[pos] >= 'A' && source_[pos] <= 'F'))) {
+                    advance();
+                }
+                if (digits == pos) {
+                    throw std::runtime_error("Invalid hexadecimal literal");
+                }
+                type = Integer;
+                tokens.push_back({type, source_.substr(start, pos - start), start_line, start_column});
+                continue;
+            }
             do { advance(); } while (pos < source_.size() && is_digit(source_[pos]));
             type = Integer;
             if (pos < source_.size() && source_[pos] == '.') {
@@ -213,7 +228,7 @@ std::vector<Token> Lexer::tokenize() const {
             advance();
             type = Operator;
         }
-        else if (std::string_view("=+-*/%!<>`").find(c) != std::string_view::npos) {
+        else if (std::string_view("=+-*/%!<>~`").find(c) != std::string_view::npos) {
             advance();
             if (pos < source_.size() && source_[pos] == '=') {
                 advance();
@@ -223,7 +238,7 @@ std::vector<Token> Lexer::tokenize() const {
             }
             type = Operator;
         }
-        else if (std::string_view("()[]{},;").find(c) != std::string_view::npos) {
+        else if (std::string_view("()[]{},;.:").find(c) != std::string_view::npos) {
             advance();
             type = Punctuation;
         }

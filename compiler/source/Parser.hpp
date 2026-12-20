@@ -14,6 +14,7 @@ public:
 private:
     std::vector<Token> tokens_;
     std::vector<std::string> typeNames_;
+    std::vector<std::string> declaredTypeNames_;
     std::size_t position_ = 0;
 
     const Token& current() const;
@@ -27,6 +28,11 @@ private:
     std::unique_ptr<ASTNode> parseStatement();
     std::unique_ptr<ASTNode> parseNamespaceMember();
     std::unique_ptr<ASTNode> parseNamespace();
+    std::unique_ptr<ASTNode> parseScopedMember(AccessLevel& access, const Token* owner);
+    std::unique_ptr<ASTNode> parseTypeDefinition();
+    std::unique_ptr<ASTNode> parseEnumDefinition();
+    std::unique_ptr<ASTNode> parseObjectMember(const Token& owner);
+    AccessLevel parseAccess();
     std::unique_ptr<ASTNode> parseName();
     std::size_t closingBrace(std::size_t opening) const;
 
@@ -34,7 +40,7 @@ private:
 
     std::unique_ptr<ASTNode> parseIf(bool expression);
 
-    std::unique_ptr<ASTNode> parseDeclaration();
+    std::unique_ptr<ASTNode> parseDeclaration(bool field = false);
 
     std::unique_ptr<ASTNode> parseFunction(std::shared_ptr<TypeInfo> type, const Token& name, NodeType kind);
 

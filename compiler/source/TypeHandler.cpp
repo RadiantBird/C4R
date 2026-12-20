@@ -35,7 +35,7 @@ std::optional<ScalarKind> TypeHandler::find(std::string_view name) {
 }
 
 bool TypeHandler::integer(ScalarKind kind) {
-    if (kind == ScalarKind::Array || kind == ScalarKind::Function) {
+    if (kind == ScalarKind::Array || kind == ScalarKind::Function || kind == ScalarKind::Object || kind == ScalarKind::Enum) {
         return false;
     }
     const auto& type = get(kind);
@@ -57,6 +57,9 @@ bool TypeHandler::fits(ScalarKind kind, const BigInteger& value) {
 }
 
 std::string TypeHandler::identity(const TypeInfo& type) {
+if (type.declaration) {
+    return type.userName;
+}
 if (type.element) {
     return "Array<" + identity(*type.element) + "," + std::to_string(type.length) + ">";
 }

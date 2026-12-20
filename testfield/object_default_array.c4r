@@ -1,0 +1,28 @@
+mut int created = 0;
+mut int destroyed = 0;
+
+struct Part {
+    int value;
+    Part() {
+        value = 10;
+        created += 1;
+    }
+    ~Part() {
+        destroyed += 1;
+    }
+}
+
+struct Group {
+    Array<Part, 2> parts;
+    Group() {}
+}
+
+int main() {
+    {
+        Group group = Group();
+        if (group.parts[0].value + group.parts[1].value != 20) {
+            return 0;
+        }
+    }
+    return created * 10 + destroyed + 20;
+}

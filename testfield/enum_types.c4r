@@ -1,0 +1,26 @@
+enum Color : uint16 {
+    red = 0x10,
+    green,
+    blue = 0x30,
+}
+
+enum Direction {
+    north,
+    east,
+    south,
+    west,
+}
+
+enum Math : function float {
+    twice = var f(var x) { return x * 2.0; },
+    square = var g(var x) { return x * x; },
+}
+
+int main() {
+    Color c = Color::green;
+    Direction d = Direction::west;
+    if (c == Color::green && d == Direction::west && Math::twice(2.0) == Math::square(2.0)) {
+        return 42;
+    }
+    return 0;
+}

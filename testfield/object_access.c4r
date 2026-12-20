@@ -1,0 +1,20 @@
+class Secret {
+    friend Reader;
+    foe Blocked;
+    int value = 40;
+public:
+    int visible = 2;
+}
+
+Secret s {};
+
+struct Reader {
+    int read() {
+        return s.value;
+    }
+}
+
+int main() {
+    Reader r {};
+    return r.read() + s.visible;
+}

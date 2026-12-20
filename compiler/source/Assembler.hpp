@@ -26,6 +26,7 @@ private:
         bool writable = false;
         const ASTNode* signature = nullptr;
         std::optional<double> floatingConstant = std::nullopt;
+        bool temporary = false;
     };
     struct Variable {
         Value value;
@@ -39,6 +40,9 @@ private:
         std::string target;
         std::optional<ValueType> type;
         std::vector<std::pair<std::string, std::string>> incoming;
+        std::shared_ptr<TypeInfo> typeInfo;
+        std::size_t ownerDepth = 0;
+        std::size_t temporaryDepth = 0;
     };
     struct FunctionSymbol {
         const ASTNode* function;
@@ -63,7 +67,30 @@ private:
     std::unordered_map<const ASTNode*, NamespaceScope*> declarationScopes_;
     std::unordered_map<const ASTNode*, std::string> irNames_;
     std::vector<const ASTNode*> globalDeclarations_;
+    std::vector<const ASTNode*> globalObjectInitializers_;
     std::vector<const ASTNode*> functionDeclarations_;
+    struct UserType {
+        std::shared_ptr<TypeInfo> type;
+        NamespaceScope* scope;
+        std::vector<const ASTNode*> fields;
+        std::unordered_map<std::string, const ASTNode*> methods;
+        std::vector<const ASTNode*> constructors;
+        const ASTNode* destructor = nullptr;
+    };
+    std::unordered_map<const ASTNode*, UserType> userTypes_;
+    std::unordered_map<const ASTNode*, BigInteger> enumValues_;
+    std::unordered_map<const ASTNode*, FunctionSymbol> enumFunctions_;
+    std::unordered_map<const ASTNode*, const ASTNode*> methodOwners_;
+    std::unordered_map<const ASTNode*, std::string> methodSymbols_;
+    std::unordered_set<const ASTNode*> mutatingMethods_;
+    std::vector<std::pair<const ASTNode*, const ASTNode*>> methodCalls_;
+    std::vector<std::vector<Variable>> owners_;
+    std::vector<Value> temporaries_;
+    std::string constructionTarget_;
+    std::string replacementTarget_;
+    std::unordered_set<const ASTNode*> initializedFields_;
+    std::vector<const ASTNode*> typeDeclarations_;
+    const ASTNode* currentObject_ = nullptr;
     std::unordered_map<std::string, Variable> globals_;
     std::vector<std::unordered_map<std::string, FunctionSymbol>> localFunctions_;
     std::vector<LexicalScope> outerScopes_;
@@ -96,6 +123,10 @@ private:
     using Type = std::shared_ptr<TypeInfo>;
     using Substitutions = std::unordered_map<std::string, Type>;
     void registerDeclarations(const ASTNode& node, NamespaceScope& scope, bool explicitMain);
+    void registerType(const ASTNode& node, NamespaceScope& scope);
+    void resolveTypes(const ASTNode& node, NamespaceScope& scope, std::unordered_set<std::string> parameters);
+    void resolveType(Type type, NamespaceScope& scope, const std::unordered_set<std::string>& parameters, const Token& token);
+    void prepareEnums();
     struct Instance {
         std::unique_ptr<ASTNode> body;
         std::string symbol;
@@ -130,11 +161,12 @@ private:
     std::string blockName();
     void startBlock(const std::string& name);
     void branch(const std::string& destination);
-    enum class BindingKind { Missing, Variable, OuterVariable, Function };
+    enum class BindingKind { Missing, Variable, OuterVariable, Function, Type, EnumMember, Field, Method };
     struct Binding {
         BindingKind kind = BindingKind::Missing;
         const Variable* variable = nullptr;
         FunctionSymbol function{nullptr, ""};
+        const Symbol* symbol = nullptr;
     };
     Binding resolveName(const std::string& name, const std::vector<Token>& qualifiers = {}) const;
     [[noreturn]] void captureError(const Token& token) const;
@@ -143,7 +175,7 @@ private:
     Value emitCall(const ASTNode& call);
     Value emitFunctionCall(const ASTNode& definition, std::string callee, const Token& token,
                            const std::vector<std::unique_ptr<ASTNode>>& arguments, bool direct,
-                           const std::vector<std::shared_ptr<TypeInfo>>& types = {});
+                           const std::vector<std::shared_ptr<TypeInfo>>& types = {}, const std::string& receiver = "");
     Value readVariable(const Variable& variable);
     std::string loadAggregate(const Value& array);
     static ValueType valueType(const TypeInfo& type);
@@ -153,6 +185,7 @@ private:
         std::shared_ptr<TypeInfo> type;
         std::string address;
         bool writable;
+        const ASTNode* field = nullptr;
     };
     ElementAddress emitIndexAddress(const ASTNode& node);
     void initializeArray(const ASTNode& initializer, const TypeInfo& type, const std::string& address);
@@ -173,6 +206,31 @@ private:
     bool canWiden(ValueType from, ValueType to) const;
     Value widen(Value value, ValueType target, const Token& token);
     Value emitBinary(const Token& token, Value left, Value right);
+    bool matches(const Value& value, const TypeInfo& type) const;
+    std::string valueLLVM(const Value& value) const;
+    Value enumValue(const Symbol& symbol, const Token& token);
+    FunctionSymbol enumFunction(const Symbol& symbol, const Token& token);
+    Value construct(const Type& type, const Token& token, const std::vector<std::unique_ptr<ASTNode>>& arguments, bool aggregate);
+    Value copyObject(const Type& type, const Value& source, const Token& token, const std::string& destination);
+    void copyArray(const Type& type, const std::string& source, const std::string& destination, const Token& token);
+    void initializeFields(const Type& type, const std::string& address, const std::vector<std::unique_ptr<ASTNode>>* initializers = nullptr, bool partial = false);
+    void defaultInitialize(const Type& type, const Token& token, const std::string& address);
+    ElementAddress fieldAddress(const Value& object, const Token& name);
+    Value readField(const ElementAddress& field);
+    Value emitMethodCall(const ASTNode& node);
+    bool needsDestruction(const TypeInfo& type) const;
+    void destroy(const TypeInfo& type, const std::string& address);
+    void destroyScope(std::size_t depth);
+    void destroyTemporaries(std::size_t depth = 0);
+    void consumeTemporary(const Value& value);
+    void prepareMethods();
+    void propagateMethodMutations();
+    void initializeGlobals();
+    bool containsObject(const TypeInfo& type) const;
+    void validateObjectLayout(const TypeInfo& type, std::unordered_set<const ASTNode*>& visiting) const;
+    std::string selfAddress_;
+    std::unordered_set<std::string> selfDerived_;
+    bool initializingFields_ = false;
 };
 
 } // namespace c4r

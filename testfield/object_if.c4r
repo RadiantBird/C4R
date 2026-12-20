@@ -1,0 +1,29 @@
+mut int destroyed = 0;
+
+struct Item {
+    int value;
+    Item(int n) {
+        value = n;
+    }
+    ~Item() {
+        destroyed += 1;
+    }
+}
+
+Item choose(bool flag) {
+    return if (flag) {
+        return Item(20);
+    } else {
+        return Item(10);
+    };
+}
+
+int main() {
+    mut Item item = choose(true);
+    item = if (false) {
+        return Item(0);
+    } else {
+        return Item(item.value + 21);
+    };
+    return item.value + destroyed;
+}

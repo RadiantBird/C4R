@@ -1,0 +1,12 @@
+namespace N {
+    struct Outer {
+        struct Inner {
+            int value = 42;
+        }
+    }
+}
+
+int main() {
+    N::Outer::Inner value {};
+    return value.value;
+}

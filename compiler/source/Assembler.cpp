@@ -22,13 +22,15 @@ namespace c4r {
 
 std::string Assembler::assemble(const ASTNode& program) {
     instances_.clear();
-    validateTypes(program, {});
+    mutatingMethods_.clear();
+    methodCalls_.clear();
     captureRequirements_.clear();
     variableMetadata_.clear();
     callSites_.clear();
     analysisPass_ = true;
     assemblePass(program);
     propagateCaptures();
+    propagateMethodMutations();
     analysisPass_ = false;
     return assemblePass(program);
 }
@@ -39,10 +41,17 @@ std::string Assembler::assemblePass(const ASTNode& program) {
     }
     needsTrap_ = false;
     intrinsics_.clear();
+    enumFunctions_.clear();
     declarationScopes_.clear();
     irNames_.clear();
     globalDeclarations_.clear();
+    globalObjectInitializers_.clear();
     functionDeclarations_.clear();
+    userTypes_.clear();
+    typeDeclarations_.clear();
+    enumValues_.clear();
+    enumFunctions_.clear();
+    currentObject_ = nullptr;
     symbols_.clear();
     currentNamespace_ = &symbols_.root();
     globals_.clear();
@@ -60,17 +69,45 @@ std::string Assembler::assemblePass(const ASTNode& program) {
         }
     }
     registerDeclarations(program, symbols_.root(), mainFunction != nullptr);
+    resolveTypes(program, symbols_.root(), {});
+    validateTypes(program, {});
+    prepareEnums();
+    prepareMethods();
     std::string ir;
+    for (const ASTNode* type : typeDeclarations_) {
+        if (type->type != NodeType::EnumDefinition) {
+            ir += "%c4r.type." + irNames_.at(type) + " = type { ";
+            const auto& fields = userTypes_.at(type).fields;
+            for (std::size_t i = 0; i < fields.size(); ++i) {
+                if (i) { ir += ", "; }
+                ir += llvmType(*fields[i]->declaredType);
+            }
+            ir += " }\n";
+        }
+    }
     for (const ASTNode* node : globalDeclarations_) {
         currentNamespace_ = declarationScopes_.at(node);
         ir += emitGlobal(*node);
+    }
+    for (const ASTNode* type : typeDeclarations_) {
+        const auto& info = userTypes_.at(type);
+        if (type->type == NodeType::EnumDefinition) { continue; }
+        for (const auto& method : info.methods) {
+            if (method.second->typeParameters.empty()) {
+                ir += emitFunction(*method.second, false, methodSymbols_.at(method.second));
+            }
+        }
+        for (const auto* constructor : info.constructors) { ir += emitFunction(*constructor, false, methodSymbols_.at(constructor)); }
+        if (info.destructor) { ir += emitFunction(*info.destructor, false, methodSymbols_.at(info.destructor)); }
     }
     if (mainFunction) {
         if (!mainFunction->typeParameters.empty() || valueType(*mainFunction->declaredType) != ValueType::Int || mainFunction->children.size() != 1) {
             throw error(mainFunction->token, "Invalid main signature");
         }
         for (const auto& node : program.children) {
-            if (node->type != NodeType::VariableDeclaration && node->type != NodeType::FunctionDefinition && node->type != NodeType::NamespaceDefinition) {
+            if (node->type != NodeType::VariableDeclaration && node->type != NodeType::FunctionDefinition &&
+                node->type != NodeType::NamespaceDefinition && node->type != NodeType::ClassDefinition &&
+                node->type != NodeType::StructDefinition && node->type != NodeType::EnumDefinition) {
                 throw error(node->token, "Top-level statements are not allowed with explicit main");
             }
         }
@@ -105,12 +142,20 @@ std::string Assembler::assemblePass(const ASTNode& program) {
 
 void Assembler::registerDeclarations(const ASTNode& node, NamespaceScope& scope, bool explicitMain) {
     for (const auto& child : node.children) {
+        if (child->type == NodeType::AccessRule) {
+            scope.accessRules.insert_or_assign(child->token.text, child->access);
+            continue;
+        }
         if (child->type == NodeType::NamespaceDefinition) {
-            NamespaceScope* nested = symbols_.declareNamespace(scope, child->token);
+            NamespaceScope* nested = symbols_.declareNamespace(scope, child->token, child->access);
             if (!nested) {
                 throw error(child->token, "Duplicate namespace or symbol");
             }
             registerDeclarations(*child, *nested, explicitMain);
+            continue;
+        }
+        if (child->type == NodeType::ClassDefinition || child->type == NodeType::StructDefinition || child->type == NodeType::EnumDefinition) {
+            registerType(*child, scope);
             continue;
         }
         bool function = child->type == NodeType::FunctionDefinition;
@@ -144,6 +189,578 @@ void Assembler::registerDeclarations(const ASTNode& node, NamespaceScope& scope,
     }
 }
 
+void Assembler::registerType(const ASTNode& node, NamespaceScope& scope) {
+    NamespaceScope* members = symbols_.declareType(scope, node);
+    if (!members) {
+        throw error(node.token, "Duplicate type '" + node.token.text + "'");
+    }
+    const Symbol* symbol = symbols_.lookup(scope, {}, node.token);
+    auto type = std::make_shared<TypeInfo>();
+    type->declaration = &node;
+    type->userName = symbol->irName;
+    type->userEnum = node.type == NodeType::EnumDefinition;
+    userTypes_.emplace(&node, UserType{type, members});
+    typeDeclarations_.push_back(&node);
+    declarationScopes_[&node] = members;
+    irNames_[&node] = symbol->irName;
+    auto& info = userTypes_.at(&node);
+    for (const auto& child : node.children) {
+        if (child->type == NodeType::AccessRule) {
+            members->accessRules.insert_or_assign(child->token.text, child->access);
+        }
+        else if (child->type == NodeType::EnumMember) {
+            if (!symbols_.declare(*members, child->token, SymbolKind::EnumMember, *child)) {
+                throw error(child->token, "Duplicate enum member");
+            }
+        }
+        else if (child->type == NodeType::VariableDeclaration) {
+            if (!symbols_.declare(*members, child->token, SymbolKind::Variable, *child)) {
+                throw error(child->token, "Duplicate field");
+            }
+            info.fields.push_back(child.get());
+        }
+        else if (child->type == NodeType::FunctionDefinition) {
+            if (!symbols_.declare(*members, child->token, SymbolKind::Function, *child)) {
+                throw error(child->token, "Duplicate method");
+            }
+            info.methods.emplace(child->token.text, child.get());
+            declarationScopes_[child.get()] = members;
+        }
+        else if (child->type == NodeType::ConstructorDefinition) {
+            info.constructors.push_back(child.get());
+            declarationScopes_[child.get()] = members;
+        }
+        else if (child->type == NodeType::DestructorDefinition) {
+            if (info.destructor) { throw error(child->token, "Duplicate destructor"); }
+            info.destructor = child.get();
+            declarationScopes_[child.get()] = members;
+        }
+        else if (child->type == NodeType::ClassDefinition || child->type == NodeType::StructDefinition || child->type == NodeType::EnumDefinition) {
+            registerType(*child, *members);
+        }
+        else {
+            throw error(child->token, "Invalid type member");
+        }
+    }
+}
+
+void Assembler::resolveType(Type type, NamespaceScope& scope, const std::unordered_set<std::string>& parameters, const Token& token) {
+    if (!type) { return; }
+    if (type->element) {
+        resolveType(type->element, scope, parameters, token);
+        return;
+    }
+    if (type->declaration || type->parameterName.empty()) { return; }
+    if (type->qualifiers.empty() && parameters.contains(type->parameterName)) { return; }
+    Token name{Identifier, type->parameterName, token.line, token.column};
+    const Symbol* symbol = symbols_.lookup(scope, type->qualifiers, name);
+    if (!symbol || symbol->kind != SymbolKind::Type) {
+        throw error(token, "Undefined type '" + name.text + "'");
+    }
+    if (!symbols_.accessible(*symbol, scope)) { throw error(token, "Type is inaccessible"); }
+    const auto& resolved = userTypes_.at(symbol->declaration).type;
+    type->declaration = resolved->declaration;
+    type->userName = resolved->userName;
+    type->userEnum = resolved->userEnum;
+    type->parameterName.clear();
+    type->qualifiers.clear();
+}
+
+void Assembler::resolveTypes(const ASTNode& node, NamespaceScope& scope, std::unordered_set<std::string> parameters) {
+    NamespaceScope* current = &scope;
+    auto found = declarationScopes_.find(&node);
+    if (found != declarationScopes_.end()) { current = found->second; }
+    if (node.type == NodeType::NamespaceDefinition) {
+        current = scope.namespaces.at(node.token.text).get();
+    }
+    for (const auto& parameter : node.typeParameters) { parameters.insert(parameter.text); }
+    resolveType(node.declaredType, *current, parameters, node.token);
+    for (const auto& type : node.typeArguments) { resolveType(type, *current, parameters, node.token); }
+    if (node.receiver) { resolveTypes(*node.receiver, *current, parameters); }
+    for (const auto& child : node.children) { resolveTypes(*child, *current, parameters); }
+}
+
+void Assembler::prepareEnums() {
+    for (const ASTNode* node : typeDeclarations_) {
+        if (node->type != NodeType::EnumDefinition) { continue; }
+        auto& info = userTypes_.at(node);
+        currentNamespace_ = info.scope;
+        if (!node->functionEnum && !TypeHandler::integer(valueType(*node->declaredType))) {
+            throw error(node->token, "Enum base must be an integer type");
+        }
+        BigInteger next = 0;
+        const ASTNode* functionSignature = nullptr;
+        for (const auto& member : node->children) {
+            if (member->type == NodeType::AccessRule) { continue; }
+            if (node->functionEnum) {
+                if (member->children.empty() || member->children[0]->type != NodeType::FunctionExpression) {
+                    throw error(member->token, "Function enum member requires a function");
+                }
+                const ASTNode& function = *member->children[0];
+                if (!TypeHandler::equal(*function.declaredType, *node->declaredType) ||
+                    (functionSignature && !sameSignature(*functionSignature, function))) {
+                    throw error(member->token, "Function enum signature mismatch");
+                }
+                functionSignature = &function;
+                const Symbol* symbol = symbols_.lookup(*info.scope, {}, member->token);
+                enumFunction(*symbol, member->token);
+                continue;
+            }
+            if (!member->children.empty()) {
+                bool previous = foldingConstants_;
+                foldingConstants_ = true;
+                Value value = emitExpression(*member->children[0], valueType(*node->declaredType));
+                foldingConstants_ = previous;
+                if (value.type != valueType(*node->declaredType) || !value.constant) {
+                    throw error(member->token, "Enum value must be an integer constant");
+                }
+                next = *value.constant;
+            }
+            if (!TypeHandler::fits(valueType(*node->declaredType), next)) {
+                throw error(member->token, "Enum value out of range");
+            }
+            enumValues_.emplace(member.get(), next);
+            next = next + 1;
+        }
+    }
+    currentNamespace_ = &symbols_.root();
+}
+
+void Assembler::validateObjectLayout(const TypeInfo& type, std::unordered_set<const ASTNode*>& visiting) const {
+    if (type.element) {
+        validateObjectLayout(*type.element, visiting);
+        return;
+    }
+    if (!type.declaration || type.userEnum) { return; }
+    if (!visiting.insert(type.declaration).second) {
+        throw error(type.declaration->token, "Recursive object layout requires indirection");
+    }
+    for (const auto* field : userTypes_.at(type.declaration).fields) {
+        validateObjectLayout(*field->declaredType, visiting);
+    }
+    visiting.erase(type.declaration);
+}
+
+void Assembler::prepareMethods() {
+    methodOwners_.clear();
+    methodSymbols_.clear();
+    for (const ASTNode* type : typeDeclarations_) {
+        if (type->type == NodeType::EnumDefinition) { continue; }
+        std::unordered_set<const ASTNode*> visiting;
+        validateObjectLayout(*userTypes_.at(type).type, visiting);
+        const auto& info = userTypes_.at(type);
+        std::string prefix = irNames_.at(type);
+        for (const auto& method : info.methods) {
+            methodOwners_[method.second] = type;
+            methodSymbols_[method.second] = "c4r.method." + prefix + "." + method.first;
+        }
+        for (std::size_t i = 0; i < info.constructors.size(); ++i) {
+            const ASTNode* constructor = info.constructors[i];
+            for (std::size_t j = 0; j < i; ++j) {
+                if (sameSignature(*constructor, *info.constructors[j])) {
+                    throw error(constructor->token, "Duplicate constructor signature");
+                }
+            }
+            methodOwners_[constructor] = type;
+            methodSymbols_[constructor] = "c4r.ctor." + prefix + "." + std::to_string(i);
+        }
+        if (info.destructor) {
+            methodOwners_[info.destructor] = type;
+            methodSymbols_[info.destructor] = "c4r.dtor." + prefix;
+        }
+    }
+}
+
+bool Assembler::needsDestruction(const TypeInfo& type) const {
+    if (type.element) { return needsDestruction(*type.element); }
+    if (!type.declaration || type.userEnum) { return false; }
+    const auto& info = userTypes_.at(type.declaration);
+    if (info.destructor) { return true; }
+    for (const auto* field : info.fields) {
+        if (needsDestruction(*field->declaredType)) { return true; }
+    }
+    return false;
+}
+
+bool Assembler::containsObject(const TypeInfo& type) const {
+    if (type.element) { return containsObject(*type.element); }
+    return type.declaration && !type.userEnum;
+}
+
+void Assembler::destroy(const TypeInfo& type, const std::string& address) {
+    if (!needsDestruction(type)) { return; }
+    if (type.element) {
+        for (std::size_t i = type.length; i > 0; --i) {
+            std::string element = registerName();
+            output_ << "    " << element << " = getelementptr " << llvmType(type) << ", ptr " << address
+                    << ", i32 0, i64 " << i - 1 << "\n";
+            destroy(*type.element, element);
+        }
+        return;
+    }
+    const auto& info = userTypes_.at(type.declaration);
+    if (info.destructor) {
+        if (!analysisPass_) {
+            Symbol destructor{SymbolKind::Function, info.destructor, methodSymbols_.at(info.destructor), info.destructor->access, info.scope};
+            if (!symbols_.accessible(destructor, *currentNamespace_)) {
+                throw error(info.destructor->token, "Destructor is inaccessible");
+            }
+        }
+        output_ << "    call void @" << methodSymbols_.at(info.destructor) << "(ptr " << address << ")\n";
+    }
+    NamespaceScope* previousScope = currentNamespace_;
+    currentNamespace_ = info.scope;
+    for (auto it = info.fields.rbegin(); it != info.fields.rend(); ++it) {
+        const ASTNode* field = *it;
+        if (!needsDestruction(*field->declaredType)) { continue; }
+        auto index = std::find(info.fields.begin(), info.fields.end(), field) - info.fields.begin();
+        std::string member = registerName();
+        output_ << "    " << member << " = getelementptr " << llvmType(type) << ", ptr " << address << ", i32 0, i32 " << index << "\n";
+        destroy(*field->declaredType, member);
+    }
+    currentNamespace_ = previousScope;
+}
+
+void Assembler::destroyScope(std::size_t depth) {
+    for (std::size_t i = owners_.size(); i > depth; --i) {
+        for (auto it = owners_[i - 1].rbegin(); it != owners_[i - 1].rend(); ++it) {
+            destroy(*it->value.arrayType, it->value.operand);
+        }
+    }
+}
+
+void Assembler::destroyTemporaries(std::size_t depth) {
+    while (temporaries_.size() > depth) {
+        Value value = temporaries_.back();
+        temporaries_.pop_back();
+        destroy(*value.arrayType, value.operand);
+    }
+}
+
+void Assembler::consumeTemporary(const Value& value) {
+    if (!value.temporary) { return; }
+    auto found = std::find_if(temporaries_.begin(), temporaries_.end(), [&value](const Value& item) {
+        return item.operand == value.operand;
+    });
+    if (found != temporaries_.end()) { temporaries_.erase(found); }
+}
+
+void Assembler::propagateMethodMutations() {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& call : methodCalls_) {
+            if (mutatingMethods_.contains(call.second) && mutatingMethods_.insert(call.first).second) { changed = true; }
+        }
+    }
+}
+
+Assembler::ElementAddress Assembler::fieldAddress(const Value& object, const Token& name) {
+    if (object.type != ValueType::Object || !object.arrayType || !object.arrayType->declaration) {
+        throw error(name, "Member access requires an object");
+    }
+    const auto& info = userTypes_.at(object.arrayType->declaration);
+    const Symbol* symbol = symbols_.lookup(*info.scope, {}, name);
+    if (!symbol || symbol->owner != info.scope || symbol->kind != SymbolKind::Variable) {
+        throw error(name, "Unknown field '" + name.text + "'");
+    }
+    if (!symbols_.accessible(*symbol, *currentNamespace_)) { throw error(name, "Field is inaccessible"); }
+    const ASTNode* field = symbol->declaration;
+    auto index = std::find(info.fields.begin(), info.fields.end(), field) - info.fields.begin();
+    std::string address = registerName();
+    output_ << "    " << address << " = getelementptr " << llvmType(*object.arrayType)
+            << ", ptr " << object.operand << ", i32 0, i32 " << index << "\n";
+    if (object.operand == selfAddress_ || selfDerived_.contains(object.operand)) { selfDerived_.insert(address); }
+    bool writable = object.writable && field->mutableVariable;
+    if (currentFunction_ && currentFunction_->type == NodeType::ConstructorDefinition &&
+        object.operand == selfAddress_ && !initializedFields_.contains(field)) {
+        writable = true;
+    }
+    return {field->declaredType, address, writable, field};
+}
+
+Assembler::Value Assembler::readField(const ElementAddress& field) {
+    if (currentFunction_ && currentFunction_->type == NodeType::ConstructorDefinition &&
+        selfDerived_.contains(field.address) && !initializedFields_.contains(field.field) && !initializingFields_) {
+        throw error(field.field->token, "Field is not initialized");
+    }
+    Value value{valueType(*field.type), field.address};
+    if (field.type->element || field.type->declaration) { value.arrayType = field.type; }
+    value.writable = field.writable;
+    if (value.type == ValueType::Object || value.type == ValueType::Array) { return value; }
+    std::string result = registerName();
+    output_ << "    " << result << " = load " << llvmType(*field.type) << ", ptr " << field.address << "\n";
+    value.operand = result;
+    return value;
+}
+
+void Assembler::defaultInitialize(const Type& type, const Token& token, const std::string& address) {
+    if (type->element) {
+        for (std::size_t i = 0; i < type->length; ++i) {
+            std::string element = registerName();
+            output_ << "    " << element << " = getelementptr " << llvmType(*type) << ", ptr " << address
+                    << ", i32 0, i64 " << i << "\n";
+            defaultInitialize(type->element, token, element);
+        }
+    }
+    else if (type->declaration && !type->userEnum) {
+        std::string previous = constructionTarget_;
+        constructionTarget_ = address;
+        std::vector<std::unique_ptr<ASTNode>> empty;
+        construct(type, token, empty, userTypes_.at(type->declaration).constructors.empty());
+        constructionTarget_ = previous;
+    }
+    else {
+        output_ << "    store " << llvmType(*type) << " zeroinitializer, ptr " << address << "\n";
+    }
+}
+
+void Assembler::initializeFields(const Type& type, const std::string& address, const std::vector<std::unique_ptr<ASTNode>>* initializers, bool partial) {
+    const auto& info = userTypes_.at(type->declaration);
+    if (initializers && initializers->size() > info.fields.size()) {
+        throw error(type->declaration->token, "Too many field initializers");
+    }
+    auto oldNamespace = currentNamespace_;
+    auto oldObject = currentObject_;
+    auto oldSelf = selfAddress_;
+    bool oldInitializing = initializingFields_;
+    initializingFields_ = true;
+    currentNamespace_ = info.scope;
+    currentObject_ = type->declaration;
+    selfAddress_ = address;
+    Value self{ValueType::Object, address};
+    self.arrayType = type;
+    self.writable = true;
+    for (std::size_t i = 0; i < info.fields.size(); ++i) {
+        const ASTNode* field = info.fields[i];
+        ElementAddress destination = fieldAddress(self, field->token);
+        std::optional<Value> value;
+        if (initializers && i < initializers->size()) {
+            Symbol symbol{SymbolKind::Variable, field, "", field->access, info.scope};
+            if (!symbols_.accessible(symbol, *oldNamespace)) { throw error(field->token, "Field is inaccessible"); }
+            currentNamespace_ = oldNamespace;
+            currentObject_ = oldObject;
+            selfAddress_ = oldSelf;
+            initializingFields_ = oldInitializing;
+            std::string target = constructionTarget_;
+            constructionTarget_ = destination.address;
+            const ASTNode& expression = *(*initializers)[i];
+            if (field->declaredType->element) {
+                initializeArray(expression, *field->declaredType, destination.address);
+                value = Value{ValueType::Array, destination.address};
+                value->arrayType = field->declaredType;
+            }
+            else if (expression.type == NodeType::ArrayInitializer && field->declaredType->declaration && !field->declaredType->userEnum) {
+                value = construct(field->declaredType, field->token, expression.children, true);
+            }
+            else { value = emitExpression(expression, valueType(*field->declaredType)); }
+            constructionTarget_ = target;
+            currentNamespace_ = info.scope;
+            currentObject_ = type->declaration;
+            selfAddress_ = address;
+            initializingFields_ = true;
+        }
+        else if (!field->children.empty()) {
+            std::string target = constructionTarget_;
+            constructionTarget_ = destination.address;
+            if (field->declaredType->element) {
+                initializeArray(*field->children[0], *field->declaredType, destination.address);
+                value = Value{ValueType::Array, destination.address, std::nullopt, field->declaredType};
+            }
+            else { value = emitExpression(*field->children[0], valueType(*field->declaredType)); }
+            constructionTarget_ = target;
+        }
+        else if (field->declaredType->element && containsObject(*field->declaredType)) {
+            defaultInitialize(field->declaredType, field->token, destination.address);
+            value = Value{ValueType::Array, destination.address, std::nullopt, field->declaredType};
+        }
+        else if (field->declaredType->declaration && !field->declaredType->userEnum) {
+            const auto& nested = userTypes_.at(field->declaredType->declaration);
+            if (!nested.constructors.empty() || !partial) {
+                std::string target = constructionTarget_;
+                constructionTarget_ = destination.address;
+                std::vector<std::unique_ptr<ASTNode>> empty;
+                value = construct(nested.type, field->token, empty, nested.constructors.empty());
+                constructionTarget_ = target;
+            }
+        }
+        if (!value) {
+            if (!partial) {
+                output_ << "    store " << llvmType(*field->declaredType) << " zeroinitializer, ptr " << destination.address << "\n";
+                initializedFields_.insert(field);
+            }
+            continue;
+        }
+        if (!matches(*value, *field->declaredType)) { throw error(field->token, "Field initializer type mismatch"); }
+        if (value->type == ValueType::Object && value->operand != destination.address && !value->temporary) {
+            value = copyObject(field->declaredType, *value, field->token, destination.address);
+        }
+        if (value->type == ValueType::Object || value->type == ValueType::Array) {
+            if (value->operand != destination.address) {
+                throw error(field->token, "Object copy is not permitted");
+            }
+            consumeTemporary(*value);
+        }
+        else {
+            output_ << "    store " << llvmType(*field->declaredType) << " " << value->operand << ", ptr " << destination.address << "\n";
+        }
+        initializedFields_.insert(field);
+    }
+    currentNamespace_ = oldNamespace;
+    currentObject_ = oldObject;
+    selfAddress_ = oldSelf;
+    initializingFields_ = oldInitializing;
+}
+
+Assembler::Value Assembler::copyObject(const Type& type, const Value& source, const Token& token, const std::string& destination) {
+    if (!matches(source, *type) || needsDestruction(*type)) {
+        throw error(token, "Object copy is not permitted");
+    }
+    const auto& info = userTypes_.at(type->declaration);
+    const ASTNode* selected = nullptr;
+    for (const auto* constructor : info.constructors) {
+        if (constructor->children.size() == 2 && TypeHandler::equal(*constructor->children[0]->declaredType, *type)) {
+            selected = constructor;
+            break;
+        }
+    }
+    if (!selected) { throw error(token, "Object copy requires an explicit copy constructor"); }
+    Symbol symbol{SymbolKind::Function, selected, methodSymbols_.at(selected), selected->access, info.scope};
+    if (!symbols_.accessible(symbol, *currentNamespace_)) { throw error(token, "Copy constructor is inaccessible"); }
+    output_ << "    call void @" << methodSymbols_.at(selected) << "(ptr " << destination << ", ptr " << source.operand << ")\n";
+    Value result{ValueType::Object, destination};
+    result.arrayType = type;
+    return result;
+}
+
+void Assembler::copyArray(const Type& type, const std::string& source, const std::string& destination, const Token& token) {
+    if (needsDestruction(*type)) { throw error(token, "Copying a destructible array is not permitted"); }
+    if (!containsObject(*type)) {
+        std::string value = registerName();
+        output_ << "    " << value << " = load " << llvmType(*type) << ", ptr " << source << "\n";
+        output_ << "    store " << llvmType(*type) << " " << value << ", ptr " << destination << "\n";
+        return;
+    }
+    for (std::size_t i = 0; i < type->length; ++i) {
+        std::string from = registerName();
+        std::string to = registerName();
+        output_ << "    " << from << " = getelementptr " << llvmType(*type) << ", ptr " << source << ", i32 0, i64 " << i << "\n";
+        output_ << "    " << to << " = getelementptr " << llvmType(*type) << ", ptr " << destination << ", i32 0, i64 " << i << "\n";
+        if (type->element->element) { copyArray(type->element, from, to, token); }
+        else {
+            Value value{ValueType::Object, from};
+            value.arrayType = type->element;
+            copyObject(type->element, value, token, to);
+        }
+    }
+}
+
+Assembler::Value Assembler::construct(const Type& type, const Token& token,
+    const std::vector<std::unique_ptr<ASTNode>>& arguments, bool aggregate) {
+    if (!type->declaration || type->userEnum) { throw error(token, "Type cannot be constructed"); }
+    const auto& info = userTypes_.at(type->declaration);
+    std::string target = constructionTarget_;
+    std::string previousTarget = target;
+    bool temporary = target.empty();
+    constructionTarget_.clear();
+    std::vector<const ASTNode*> candidates;
+    for (const auto* constructor : info.constructors) {
+        if (constructor->children.size() == arguments.size() + 1) { candidates.push_back(constructor); }
+    }
+    if (info.constructors.empty() && !aggregate) { throw error(token, "No constructor is declared"); }
+    if (info.constructors.empty()) {
+        if (target.empty()) {
+            target = registerName();
+            allocations_ << "    " << target << " = alloca " << llvmType(*type) << "\n";
+        }
+        if (target == replacementTarget_ && !target.empty() && needsDestruction(*type)) {
+            throw error(token, "Replacing a destructible aggregate requires a constructor");
+        }
+        initializeFields(type, target, &arguments);
+        Value result{ValueType::Object, target};
+        result.arrayType = type;
+        result.temporary = temporary;
+        if (temporary && needsDestruction(*type)) { temporaries_.push_back(result); }
+        constructionTarget_ = previousTarget;
+        return result;
+    }
+    std::vector<Value> values;
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        std::optional<ValueType> expected;
+        if (candidates.size() == 1) { expected = valueType(*candidates[0]->children[i]->declaredType); }
+        else if (info.constructors.empty() && i < info.fields.size()) { expected = valueType(*info.fields[i]->declaredType); }
+        values.push_back(emitExpression(*arguments[i], expected));
+    }
+    const ASTNode* selected = nullptr;
+    for (const auto* candidate : candidates) {
+        bool match = true;
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (!matches(values[i], *candidate->children[i]->declaredType)) { match = false; }
+        }
+        if (match) {
+            if (selected) { throw error(token, "Ambiguous constructor"); }
+            selected = candidate;
+        }
+    }
+    if (!info.constructors.empty() && !selected) { throw error(token, "No matching constructor"); }
+    if (selected) {
+        if (needsDestruction(*type) && selected->children.size() == 2 &&
+            TypeHandler::equal(*selected->children[0]->declaredType, *type)) {
+            throw error(token, "Destructible objects cannot be copied");
+        }
+        Symbol constructor{SymbolKind::Function, selected, methodSymbols_.at(selected), selected->access, info.scope};
+        if (!symbols_.accessible(constructor, *currentNamespace_)) { throw error(token, "Constructor is inaccessible"); }
+    }
+    if (target.empty()) {
+        target = registerName();
+        allocations_ << "    " << target << " = alloca " << llvmType(*type) << "\n";
+    }
+    if (selected) {
+        if (target == replacementTarget_ && !target.empty()) { destroy(*type, target); }
+        std::string parameters = "ptr " + target;
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            const auto& formal = *selected->children[i]->declaredType;
+            if (values[i].type == ValueType::Object) {
+                if (!values[i].temporary && !TypeHandler::equal(formal, *type)) {
+                    std::string storage = registerName();
+                    allocations_ << "    " << storage << " = alloca " << llvmType(formal) << "\n";
+                    values[i] = copyObject(selected->children[i]->declaredType, values[i], token, storage);
+                }
+                else if (needsDestruction(formal) && !values[i].temporary) { throw error(token, "Object copy is not permitted"); }
+                parameters += ", ptr " + values[i].operand;
+                consumeTemporary(values[i]);
+            }
+            else if (formal.element) {
+                if (needsDestruction(formal)) {
+                    if (!values[i].temporary) { throw error(token, "Copying a destructible array is not permitted"); }
+                    parameters += ", ptr " + values[i].operand;
+                    consumeTemporary(values[i]);
+                }
+                else {
+                    std::string storage = values[i].operand;
+                    if (containsObject(formal) && !values[i].temporary) {
+                        storage = registerName();
+                        allocations_ << "    " << storage << " = alloca " << llvmType(formal) << "\n";
+                        copyArray(selected->children[i]->declaredType, values[i].operand, storage, token);
+                    }
+                    Value array{ValueType::Array, storage, std::nullopt, selected->children[i]->declaredType};
+                    parameters += ", " + llvmType(formal) + " " + loadAggregate(array);
+                }
+            }
+            else { parameters += ", " + llvmType(formal) + " " + values[i].operand; }
+        }
+        output_ << "    call void @" << methodSymbols_.at(selected) << "(" << parameters << ")\n";
+    }
+    Value result{ValueType::Object, target};
+    result.arrayType = type;
+    result.temporary = temporary;
+    if (temporary && needsDestruction(*type)) {
+        temporaries_.push_back(result);
+    }
+    constructionTarget_ = previousTarget;
+    return result;
+}
+
 void Assembler::validateType(Type type, const std::unordered_set<std::string>& names, const Token& token) {
     while (type && type->element) {
         type = type->element;
@@ -161,6 +778,7 @@ void Assembler::validateTypes(const ASTNode& node, std::unordered_set<std::strin
     for (const auto& type : node.typeArguments) {
         validateType(type, names, node.token);
     }
+    if (node.receiver) { validateTypes(*node.receiver, names); }
     for (const auto& child : node.children) {
         validateTypes(*child, names);
     }
@@ -188,6 +806,7 @@ std::unique_ptr<ASTNode> Assembler::specialize(const ASTNode& node, const Substi
     copy->mutableVariable = node.mutableVariable;
     copy->constantVariable = node.constantVariable;
     copy->qualifiers = node.qualifiers;
+    if (node.receiver) { copy->receiver = specialize(*node.receiver, bindings); }
     copy->declaredType = substitute(node.declaredType, bindings);
     copy->typeParameters = node.typeParameters;
     for (const auto& type : node.typeArguments) {
@@ -237,7 +856,8 @@ Assembler::FunctionSymbol Assembler::instantiate(const ASTNode& definition, cons
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const auto& argument = arguments[i];
         Type type = argument.arrayType;
-        if (argument.type != ValueType::Array && argument.type != ValueType::Function && argument.type != ValueType::Void) {
+        if (argument.type != ValueType::Array && argument.type != ValueType::Object && argument.type != ValueType::Enum &&
+            argument.type != ValueType::Function && argument.type != ValueType::Void) {
             type = std::make_shared<TypeInfo>();
             type->scalar = argument.type;
             type->isBool = argument.type == ValueType::Bool;
@@ -261,6 +881,12 @@ Assembler::FunctionSymbol Assembler::instantiate(const ASTNode& definition, cons
         instance.symbol = "c4r.generic." + definition.token.text + "." + std::to_string(scheduled_.size());
     }
     declarationScopes_[instance.body.get()] = declarationScopes_.at(&definition);
+    auto owner = methodOwners_.find(&definition);
+    if (owner != methodOwners_.end()) {
+        methodOwners_[instance.body.get()] = owner->second;
+        methodSymbols_[instance.body.get()] = instance.symbol;
+        if (analysisPass_) { methodCalls_.emplace_back(&definition, instance.body.get()); }
+    }
     if (scheduled_.insert(instance.body.get()).second) {
         pendingFunctions_.push_back({instance.body.get(), instance.symbol, {}, &definition});
     }
@@ -304,6 +930,16 @@ bool Assembler::requiresAddress(const ASTNode* declaration) const {
 }
 
 std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, const std::string& localSymbol) {
+    auto method = methodOwners_.find(&function);
+    currentObject_ = nullptr;
+    if (method != methodOwners_.end()) { currentObject_ = method->second; }
+    selfAddress_ = "%self";
+    selfDerived_.clear();
+    replacementTarget_.clear();
+    initializedFields_.clear();
+    owners_.clear();
+    temporaries_.clear();
+    constructionTarget_.clear();
     auto scope = declarationScopes_.find(&function);
     currentNamespace_ = &symbols_.root();
     if (scope != declarationScopes_.end()) {
@@ -322,18 +958,27 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
     terminated_ = false;
     currentBlock_ = "entry";
     currentFunction_ = &function;
-    currentFunctionIsLocal_ = !localSymbol.empty();
+    currentFunctionIsLocal_ = !localSymbol.empty() && !currentObject_;
     capturePointers_.clear();
     explicitCaptures_.clear();
     scopes_.emplace_back();
+    owners_.emplace_back();
     localFunctions_.emplace_back();
     ValueType returnType = ValueType::Int;
     if (!entryPoint) {
         returnType = valueType(*function.declaredType);
     }
     values_.push_back({"", returnType, {}});
+    if (!entryPoint && function.declaredType->declaration) { values_.back().typeInfo = function.declaredType; }
     std::string name = "main";
     std::string parameters;
+    bool indirectResult = returnType == ValueType::Object ||
+        (returnType == ValueType::Array && needsDestruction(*function.declaredType));
+    if (indirectResult) { parameters = "ptr %result"; }
+    if (currentObject_) {
+        if (!parameters.empty()) { parameters += ", "; }
+        parameters += "ptr %self";
+    }
     if (!analysisPass_) {
         const auto& captures = captureRequirements_[&function];
         for (std::size_t i = 0; i < captures.size(); ++i) {
@@ -345,7 +990,8 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
             capturePointers_.emplace(captures[i], std::move(argument));
         }
     }
-    if (function.type == NodeType::FunctionDefinition || function.type == NodeType::FunctionExpression) {
+    if (function.type == NodeType::FunctionDefinition || function.type == NodeType::FunctionExpression ||
+        function.type == NodeType::ConstructorDefinition || function.type == NodeType::DestructorDefinition) {
         name = function.token.text;
         auto irName = irNames_.find(&function);
         if (irName != irNames_.end()) {
@@ -365,13 +1011,22 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
             std::string argument = "%arg" + std::to_string(i);
             const auto& type = parameter.declaredType;
             std::string irType = llvmType(*type);
-            parameters += irType + " " + argument;
+            bool objectParameter = valueType(*type) == ValueType::Object;
+            bool ownedArray = type->element && needsDestruction(*type);
+            if (objectParameter || ownedArray) { parameters += "ptr " + argument; }
+            else { parameters += irType + " " + argument; }
             Value value{valueType(*type), argument};
+            if (type->declaration) { value.arrayType = type; }
+            if (objectParameter) {
+                value.writable = parameter.mutableVariable;
+                if (needsDestruction(*type)) { owners_.back().push_back({value, parameter.mutableVariable, true, &parameter, &function}); }
+            }
             if (type->element) {
                 value.arrayType = type;
                 value.writable = parameter.mutableVariable;
+                if (ownedArray) { owners_.back().push_back({value, parameter.mutableVariable, true, &parameter, &function}); }
             }
-            bool stored = type->element || parameter.mutableVariable || requiresAddress(&parameter);
+            bool stored = !objectParameter && !ownedArray && (type->element || parameter.mutableVariable || requiresAddress(&parameter));
             if (stored) {
                 std::string storage = registerName();
                 allocations_ << "    " << storage << " = alloca " << irType << "\n";
@@ -384,17 +1039,30 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
             }
             scopes_.back().emplace(parameter.token.text, std::move(variable));
         }
+        if (entryPoint) { initializeGlobals(); }
+        if (currentFunction_->type == NodeType::ConstructorDefinition) {
+            initializeFields(userTypes_.at(currentObject_).type, selfAddress_, nullptr, true);
+        }
         emitStatements(*function.children.back());
+        if (currentFunction_->type == NodeType::ConstructorDefinition) {
+            for (const ASTNode* field : userTypes_.at(currentObject_).fields) {
+                if (!initializedFields_.contains(field)) { throw error(field->token, "Field is not initialized"); }
+            }
+        }
     }
     else {
+        if (entryPoint) { initializeGlobals(); }
         for (const auto& node : function.children) {
             if (node->type != NodeType::FunctionDefinition && node->type != NodeType::NamespaceDefinition &&
+                node->type != NodeType::ClassDefinition && node->type != NodeType::StructDefinition && node->type != NodeType::EnumDefinition &&
                 (!terminated_ || node->type == NodeType::CaptureDeclaration)) {
                 emitStatement(*node);
             }
         }
     }
     if (!terminated_) {
+        destroyTemporaries();
+        destroyScope(0);
         if (returnType == ValueType::Void) {
             output_ << "    ret void\n";
         }
@@ -407,7 +1075,8 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
     }
     std::string resultType = "i32";
     if (!entryPoint) {
-        resultType = llvmType(*function.declaredType);
+        if (indirectResult) { resultType = "void"; }
+        else { resultType = llvmType(*function.declaredType); }
     }
     std::string linkage;
     if (!localSymbol.empty()) {
@@ -481,6 +1150,16 @@ std::string Assembler::emitGlobal(const ASTNode& node) {
         return name + " = " + kind + "ptr " + initializer + "\n";
     }
     Type type = node.declaredType;
+    if (containsObject(*type)) {
+        if (needsDestruction(*type)) { throw error(node.token, "Destructible globals are not supported"); }
+        Value value{valueType(*type), name};
+        value.arrayType = type;
+        value.writable = node.mutableVariable;
+        globals_.emplace(symbol, Variable{value, node.mutableVariable, true});
+        globalObjectInitializers_.push_back(&node);
+        return name + " = global " + llvmType(*type) + " zeroinitializer\n";
+    }
+    if (needsDestruction(*type)) { throw error(node.token, "Destructible globals are not supported"); }
     if (type->inferred) {
         validateGlobalConstant(*node.children[0]);
         bool previousFolding = foldingConstants_;
@@ -497,6 +1176,7 @@ std::string Assembler::emitGlobal(const ASTNode& node) {
     std::string initializer = globalInitializer(*node.children[0], *type, &value);
     wideConstants_ = previousWide;
     value.operand = name;
+    if (type->declaration) { value.arrayType = type; }
     if (type->element) {
         value = {ValueType::Array, name, std::nullopt, type, node.mutableVariable};
     }
@@ -510,6 +1190,34 @@ std::string Assembler::emitGlobal(const ASTNode& node) {
         kind = "global ";
     }
     return name + " = " + kind + llvmType(*type) + " " + initializer + "\n";
+}
+
+void Assembler::initializeGlobals() {
+    auto previous = currentNamespace_;
+    bool wasInitializing = initializingFields_;
+    initializingFields_ = true;
+    for (const ASTNode* node : globalObjectInitializers_) {
+        currentNamespace_ = declarationScopes_.at(node);
+        std::string address = "@" + irNames_.at(node);
+        const Type& type = node->declaredType;
+        if (type->element) { initializeArray(*node->children[0], *type, address); }
+        else {
+            std::string target = constructionTarget_;
+            constructionTarget_ = address;
+            Value value{ValueType::Void, ""};
+            if (node->children[0]->type == NodeType::ArrayInitializer) {
+                value = construct(type, node->token, node->children[0]->children, true);
+            }
+            else { value = emitExpression(*node->children[0], ValueType::Object); }
+            constructionTarget_ = target;
+            if (!matches(value, *type) || value.operand != address) {
+                throw error(node->token, "Global object requires direct construction");
+            }
+        }
+        destroyTemporaries();
+    }
+    currentNamespace_ = previous;
+    initializingFields_ = wasInitializing;
 }
 
 std::runtime_error Assembler::error(const Token& token, const std::string& message) {
@@ -532,7 +1240,7 @@ void Assembler::branch(const std::string& destination) {
 }
 
 Assembler::Binding Assembler::resolveName(const std::string& name, const std::vector<Token>& qualifiers) const {
-    if (qualifiers.empty()) {
+    if (qualifiers.empty() && !initializingFields_) {
     for (std::size_t i = scopes_.size(); i > 0; --i) {
         auto variable = scopes_[i - 1].find(name);
         if (variable != scopes_[i - 1].end()) {
@@ -555,6 +1263,19 @@ Assembler::Binding Assembler::resolveName(const std::string& name, const std::ve
     }
     }
     const Symbol* symbol = symbols_.lookup(*currentNamespace_, qualifiers, Token{Identifier, name, 0, 0});
+    if (symbol && !symbols_.accessible(*symbol, *currentNamespace_)) {
+        throw std::runtime_error("Inaccessible symbol '" + name + "'");
+    }
+    if (symbol && symbol->kind == SymbolKind::Type) {
+        return {BindingKind::Type, nullptr, {nullptr, ""}, symbol};
+    }
+    if (symbol && symbol->kind == SymbolKind::EnumMember) {
+        return {BindingKind::EnumMember, nullptr, {nullptr, ""}, symbol};
+    }
+    if (symbol && symbol->owner->declaration && symbol->owner->declaration->type != NodeType::EnumDefinition) {
+        if (symbol->kind == SymbolKind::Variable) { return {BindingKind::Field, nullptr, {nullptr, ""}, symbol}; }
+        if (symbol->kind == SymbolKind::Function) { return {BindingKind::Method, nullptr, {nullptr, ""}, symbol}; }
+    }
     if (symbol && symbol->kind == SymbolKind::Function) {
         return {BindingKind::Function, nullptr, {symbol->declaration, symbol->irName}};
     }
@@ -565,6 +1286,66 @@ Assembler::Binding Assembler::resolveName(const std::string& name, const std::ve
         }
     }
     return {};
+}
+
+bool Assembler::matches(const Value& value, const TypeInfo& type) const {
+    if (value.type != valueType(type)) { return false; }
+    if (type.element || type.declaration) {
+        return value.arrayType && TypeHandler::equal(*value.arrayType, type);
+    }
+    return true;
+}
+
+std::string Assembler::valueLLVM(const Value& value) const {
+    if ((value.type == ValueType::Object || value.type == ValueType::Enum || value.type == ValueType::Array) && value.arrayType) {
+        return llvmType(*value.arrayType);
+    }
+    return scalarType(value.type);
+}
+
+Assembler::Value Assembler::enumValue(const Symbol& symbol, const Token& token) {
+    const ASTNode* owner = symbol.owner->declaration;
+    if (!owner || owner->type != NodeType::EnumDefinition || owner->functionEnum) {
+        throw error(token, "Expected an integer enum member");
+    }
+    auto found = enumValues_.find(symbol.declaration);
+    if (found == enumValues_.end()) { throw error(token, "Enum value is not yet available"); }
+    return {ValueType::Enum, found->second.str(), found->second, userTypes_.at(owner).type};
+}
+
+Assembler::FunctionSymbol Assembler::enumFunction(const Symbol& symbol, const Token& token) {
+    const ASTNode* owner = symbol.owner->declaration;
+    if (!owner || !owner->functionEnum || symbol.declaration->children.empty()) {
+        throw error(token, "Expected a function enum member");
+    }
+    const ASTNode* expression = symbol.declaration->children[0].get();
+    auto found = enumFunctions_.find(expression);
+    if (found != enumFunctions_.end()) { return found->second; }
+    std::string name = "c4r.enum." + irNames_.at(owner) + "." + symbol.declaration->token.text;
+    FunctionSymbol function{expression, name};
+    enumFunctions_.emplace(expression, function);
+    declarationScopes_[expression] = symbol.owner;
+    pendingFunctions_.push_back({expression, name, {}});
+    return function;
+}
+
+Assembler::Value Assembler::emitMethodCall(const ASTNode& node) {
+    Value object = emitExpression(*node.receiver);
+    if (object.type != ValueType::Object || !object.arrayType) { throw error(node.token, "Method requires an object"); }
+    const auto& info = userTypes_.at(object.arrayType->declaration);
+    const Symbol* symbol = symbols_.lookup(*info.scope, {}, node.token);
+    if (!symbol || symbol->owner != info.scope || symbol->kind != SymbolKind::Function) {
+        throw error(node.token, "Unknown method '" + node.token.text + "'");
+    }
+    if (!symbols_.accessible(*symbol, *currentNamespace_)) { throw error(node.token, "Method is inaccessible"); }
+    const ASTNode* method = symbol->declaration;
+    if (analysisPass_ && (object.operand == selfAddress_ || selfDerived_.contains(object.operand)) && methodOwners_.contains(currentFunction_)) {
+        methodCalls_.emplace_back(currentFunction_, method);
+    }
+    if (!analysisPass_ && mutatingMethods_.contains(method) && !object.writable) {
+        throw error(node.token, "Mutating method requires a mutable object");
+    }
+    return emitFunctionCall(*method, "@" + methodSymbols_.at(method), node.token, node.children, false, node.typeArguments, object.operand);
 }
 
 [[noreturn]] void Assembler::captureError(const Token& token) const {
@@ -605,6 +1386,19 @@ Assembler::Value Assembler::emitCall(const ASTNode& call) {
     const auto& token = call.token;
     const auto& arguments = call.children;
     Binding binding = resolveName(token.text, call.qualifiers);
+    if (binding.kind == BindingKind::Type) {
+        return construct(userTypes_.at(binding.symbol->declaration).type, token, arguments, false);
+    }
+    if (binding.kind == BindingKind::Method) {
+        if (!currentObject_) { throw error(token, "Instance method requires an object"); }
+        const ASTNode* method = binding.symbol->declaration;
+        if (analysisPass_ && methodOwners_.contains(currentFunction_)) { methodCalls_.emplace_back(currentFunction_, method); }
+        return emitFunctionCall(*method, "@" + methodSymbols_.at(method), token, arguments, false, call.typeArguments, selfAddress_);
+    }
+    if (binding.kind == BindingKind::EnumMember) {
+        FunctionSymbol function = enumFunction(*binding.symbol, token);
+        return emitFunctionCall(*function.function, "@" + function.symbol, token, arguments, true);
+    }
     if (binding.kind == BindingKind::OuterVariable) {
         captureError(token);
     }
@@ -626,11 +1420,16 @@ Assembler::Value Assembler::emitCall(const ASTNode& call) {
 
 Assembler::Value Assembler::emitFunctionCall(const ASTNode& definition, std::string callee, const Token& token,
                        const std::vector<std::unique_ptr<ASTNode>>& arguments, bool direct,
-                       const std::vector<std::shared_ptr<TypeInfo>>& types) {
+                       const std::vector<std::shared_ptr<TypeInfo>>& types, const std::string& receiver) {
+    if (!types.empty() && definition.typeParameters.empty()) {
+        throw error(token, "Type arguments require a generic function");
+    }
     if (arguments.size() + 1 != definition.children.size()) {
         throw error(token, "Function argument count mismatch");
     }
     std::vector<Value> actual;
+    std::string destination = constructionTarget_;
+    constructionTarget_.clear();
     Substitutions explicitBindings;
     for (std::size_t i = 0; i < types.size() && i < definition.typeParameters.size(); ++i) {
         explicitBindings.emplace(definition.typeParameters[i].text, types[i]);
@@ -646,11 +1445,18 @@ Assembler::Value Assembler::emitFunctionCall(const ASTNode& definition, std::str
         if (expected && value.type != *expected && canWiden(value.type, *expected)) {
             value = widen(std::move(value), *expected, argument->token);
         }
-        if (value.type == ValueType::Array) {
+        if (value.type == ValueType::Array && !needsDestruction(*value.arrayType)) {
+            if (containsObject(*value.arrayType) && !value.temporary) {
+                std::string storage = registerName();
+                allocations_ << "    " << storage << " = alloca " << llvmType(*value.arrayType) << "\n";
+                copyArray(value.arrayType, value.operand, storage, argument->token);
+                value.operand = storage;
+            }
             value.operand = loadAggregate(value);
         }
         actual.push_back(std::move(value));
     }
+    constructionTarget_ = destination;
     const ASTNode* target = &definition;
     if (!definition.typeParameters.empty()) {
         auto instance = instantiate(definition, types, actual, token);
@@ -659,6 +1465,22 @@ Assembler::Value Assembler::emitFunctionCall(const ASTNode& definition, std::str
     }
     const ASTNode& function = *target;
     std::string parameters;
+    bool objectResult = valueType(*function.declaredType) == ValueType::Object;
+    bool ownedArrayResult = function.declaredType->element && needsDestruction(*function.declaredType);
+    std::string resultAddress;
+    bool temporaryResult = destination.empty();
+    if (objectResult || ownedArrayResult) {
+        resultAddress = destination;
+        if (resultAddress.empty()) {
+            resultAddress = registerName();
+            allocations_ << "    " << resultAddress << " = alloca " << llvmType(*function.declaredType) << "\n";
+        }
+        parameters = "ptr " + resultAddress;
+    }
+    if (!receiver.empty()) {
+        if (!parameters.empty()) { parameters += ", "; }
+        parameters += "ptr " + receiver;
+    }
     if (analysisPass_ && direct) {
         CallSite call{currentFunction_, &function, token, {}};
         for (const auto& scope : scopes_) {
@@ -681,13 +1503,35 @@ Assembler::Value Assembler::emitFunctionCall(const ASTNode& definition, std::str
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const Value& value = actual[i];
         const auto& expected = *function.children[i]->declaredType;
-        if (value.type != valueType(expected) || (expected.element && !TypeHandler::equal(expected, *value.arrayType))) {
+        if (!matches(value, expected)) {
             throw error(arguments[i]->token, "Function argument type mismatch");
         }
         if (!parameters.empty()) {
             parameters += ", ";
         }
-        parameters += llvmType(expected) + " " + value.operand;
+        if (value.type == ValueType::Object || (value.type == ValueType::Array && needsDestruction(expected))) {
+            std::string address = value.operand;
+            if (!value.temporary) {
+                if (value.type != ValueType::Object || needsDestruction(expected)) {
+                    throw error(arguments[i]->token, "Named object cannot be copied into an argument");
+                }
+                address = registerName();
+                allocations_ << "    " << address << " = alloca " << llvmType(expected) << "\n";
+                copyObject(function.children[i]->declaredType, value, arguments[i]->token, address);
+            }
+            parameters += "ptr " + address;
+            consumeTemporary(value);
+        }
+        else { parameters += llvmType(expected) + " " + value.operand; }
+    }
+    if (objectResult || ownedArrayResult) {
+        if (resultAddress == replacementTarget_ && !resultAddress.empty()) { destroy(*function.declaredType, resultAddress); }
+        output_ << "    call void " << callee << "(" << parameters << ")\n";
+        Value value{valueType(*function.declaredType), resultAddress};
+        value.arrayType = function.declaredType;
+        value.temporary = temporaryResult;
+        if (temporaryResult && needsDestruction(*value.arrayType)) { temporaries_.push_back(value); }
+        return value;
     }
     if (function.declaredType->isVoid) {
         output_ << "    call void " << callee << "(" << parameters << ")\n";
@@ -700,13 +1544,17 @@ Assembler::Value Assembler::emitFunctionCall(const ASTNode& definition, std::str
         std::string address = registerName();
         allocations_ << "    " << address << " = alloca " << llvmType(*type) << "\n";
         output_ << "    store " << llvmType(*type) << " " << result << ", ptr " << address << "\n";
-        return {ValueType::Array, address, std::nullopt, type};
+        Value value{ValueType::Array, address, std::nullopt, type};
+        value.temporary = true;
+        return value;
     }
-    return {valueType(*type), result};
+    Value value{valueType(*type), result};
+    if (type->declaration) { value.arrayType = type; }
+    return value;
 }
 
 Assembler::Value Assembler::readVariable(const Variable& variable) {
-    if (variable.value.type == ValueType::Array) {
+    if (variable.value.type == ValueType::Array || variable.value.type == ValueType::Object) {
         return variable.value;
     }
     if (!variable.isMutable && !variable.stored) {
@@ -719,7 +1567,7 @@ Assembler::Value Assembler::readVariable(const Variable& variable) {
         value.operand = std::move(result);
         return value;
     }
-    output_ << "    " << result << " = load " << scalarType(variable.value.type) << ", ptr " << variable.value.operand << "\n";
+    output_ << "    " << result << " = load " << valueLLVM(variable.value) << ", ptr " << variable.value.operand << "\n";
     Value value = variable.value;
     value.operand = std::move(result);
     return value;
@@ -732,6 +1580,10 @@ std::string Assembler::loadAggregate(const Value& array) {
 }
 
 Assembler::ValueType Assembler::valueType(const TypeInfo& type) {
+    if (type.declaration) {
+        if (type.userEnum) { return ValueType::Enum; }
+        return ValueType::Object;
+    }
     if (type.element) {
         return ValueType::Array;
     }
@@ -749,6 +1601,14 @@ std::string Assembler::scalarType(ValueType type) {
 }
 
 std::string Assembler::llvmType(const TypeInfo& type) const {
+    if (type.declaration) {
+        if (type.userEnum) {
+            const ASTNode* declaration = type.declaration;
+            if (declaration->functionEnum) { return "ptr"; }
+            return llvmType(*declaration->declaredType);
+        }
+        return "%c4r.type." + type.userName;
+    }
     if (!type.element) {
         return scalarType(valueType(type));
     }
@@ -796,14 +1656,27 @@ Assembler::ElementAddress Assembler::emitIndexAddress(const ASTNode& node) {
     std::string address = registerName();
     output_ << "    " << address << " = getelementptr " << llvmType(*base.arrayType)
             << ", ptr " << base.operand << ", i32 0, i64 " << indexOperand << "\n";
+    if (base.operand == selfAddress_ || selfDerived_.contains(base.operand)) { selfDerived_.insert(address); }
     return {base.arrayType->element, address, base.writable};
 }
 
 void Assembler::initializeArray(const ASTNode& initializer, const TypeInfo& type, const std::string& address) {
     if (initializer.type != NodeType::ArrayInitializer) {
+        std::string previous = constructionTarget_;
+        if (needsDestruction(type)) { constructionTarget_ = address; }
         Value source = emitExpression(initializer);
+        constructionTarget_ = previous;
         if (source.type != ValueType::Array || !TypeHandler::equal(*source.arrayType, type)) {
             throw error(initializer.token, "Array initializer type mismatch");
+        }
+        if (needsDestruction(type)) {
+            if (source.operand != address) { throw error(initializer.token, "Copying a destructible array is not permitted"); }
+            consumeTemporary(source);
+            return;
+        }
+        if (containsObject(type) && !source.temporary) {
+            copyArray(source.arrayType, source.operand, address, initializer.token);
+            return;
         }
         auto copy = loadAggregate(source);
         output_ << "    store " << llvmType(type) << " " << copy << ", ptr " << address << "\n";
@@ -820,12 +1693,25 @@ void Assembler::initializeArray(const ASTNode& initializer, const TypeInfo& type
         if (type.element->element) {
             initializeArray(element, *type.element, elementAddress);
         }
+        else if (valueType(*type.element) == ValueType::Object) {
+            std::string previous = constructionTarget_;
+            constructionTarget_ = elementAddress;
+            Value value{ValueType::Void, ""};
+            if (element.type == NodeType::ArrayInitializer) {
+                value = construct(type.element, element.token, element.children, true);
+            }
+            else { value = emitExpression(element, ValueType::Object); }
+            constructionTarget_ = previous;
+            if (!matches(value, *type.element) || value.operand != elementAddress) {
+                throw error(element.token, "Object array element requires direct construction");
+            }
+        }
         else {
             if (element.type == NodeType::ArrayInitializer) {
                 throw error(element.token, "Array initializer element type mismatch");
             }
             Value value = emitExpression(element, valueType(*type.element));
-            if (value.type != valueType(*type.element)) {
+            if (!matches(value, *type.element)) {
                 throw error(element.token, "Array initializer element type mismatch");
             }
             output_ << "    store " << llvmType(*type.element) << " " << value.operand << ", ptr " << elementAddress << "\n";
@@ -886,6 +1772,10 @@ Assembler::Value Assembler::emitFunctionValue(const ASTNode& node) {
     }
     else if (node.type == NodeType::Identifier) {
         Binding binding = resolveName(node.token.text, node.qualifiers);
+        if (binding.kind == BindingKind::EnumMember) {
+            symbol = enumFunction(*binding.symbol, node.token);
+        }
+        else {
         if (binding.kind == BindingKind::OuterVariable) {
             captureError(node.token);
         }
@@ -900,6 +1790,7 @@ Assembler::Value Assembler::emitFunctionValue(const ASTNode& node) {
             throw error(node.token, "Expected function value");
         }
         symbol = binding.function;
+        }
     }
     else {
         throw error(node.token, "Expected function value");
@@ -941,15 +1832,20 @@ void Assembler::emitStatements(const ASTNode& node) {
             pendingFunctions_.push_back({child.get(), localFunctions_.back().at(child->token.text).symbol, std::move(outer)});
         }
         else if (!terminated_ || child->type == NodeType::CaptureDeclaration) {
+            std::size_t temporaryDepth = temporaries_.size();
             emitStatement(*child);
+            if (!terminated_) { destroyTemporaries(temporaryDepth); }
         }
     }
 }
 
 void Assembler::emitBlock(const ASTNode& node) {
     scopes_.emplace_back();
+    owners_.emplace_back();
     localFunctions_.emplace_back();
     emitStatements(node);
+    if (!terminated_) { destroyScope(owners_.size() - 1); }
+    owners_.pop_back();
     localFunctions_.pop_back();
     scopes_.pop_back();
 }
@@ -1009,12 +1905,39 @@ void Assembler::emitStatement(const ASTNode& node) {
             scopes_.back().emplace(node.token.text, std::move(variable));
             return;
         }
+        if (valueType(*node.declaredType) == ValueType::Object) {
+            const Type& type = node.declaredType;
+            std::string storage = registerName();
+            allocations_ << "    " << storage << " = alloca " << llvmType(*type) << "\n";
+            std::string previous = constructionTarget_;
+            constructionTarget_ = storage;
+            Value value{ValueType::Void, ""};
+            if (node.children[0]->type == NodeType::ArrayInitializer) {
+                value = construct(type, node.token, node.children[0]->children, true);
+            }
+            else { value = emitExpression(*node.children[0], ValueType::Object); }
+            constructionTarget_ = previous;
+            if (value.type == ValueType::Object && value.operand != storage && !value.temporary) {
+                value = copyObject(type, value, node.token, storage);
+            }
+            if (!matches(value, *type) || value.operand != storage) {
+                throw error(node.token, "Object initialization requires direct construction or an explicit constructor");
+            }
+            value.writable = node.mutableVariable;
+            value.temporary = false;
+            Variable variable{value, node.mutableVariable, true, &node, currentFunction_};
+            if (needsDestruction(*type)) { owners_.back().push_back(variable); }
+            if (analysisPass_) { variableMetadata_.insert_or_assign(&node, variable); }
+            scopes_.back().emplace(node.token.text, std::move(variable));
+            return;
+        }
         if (node.declaredType->element) {
             std::string storage = registerName();
             allocations_ << "    " << storage << " = alloca " << llvmType(*node.declaredType) << "\n";
             initializeArray(*node.children[0], *node.declaredType, storage);
             Value value{ValueType::Array, storage, std::nullopt, node.declaredType, node.mutableVariable};
             Variable variable{std::move(value), node.mutableVariable, true, &node, currentFunction_};
+            if (needsDestruction(*node.declaredType)) { owners_.back().push_back(variable); }
             if (analysisPass_) {
                 variableMetadata_.insert_or_assign(&node, variable);
             }
@@ -1046,14 +1969,14 @@ void Assembler::emitStatement(const ASTNode& node) {
         if (value.type != declared && canWiden(value.type, declared)) {
             value = widen(std::move(value), declared, node.token);
         }
-        if (value.type != declared) {
+        if ((!node.declaredType->inferred && !matches(value, *node.declaredType)) || value.type != declared) {
             throw error(node.token, "Initializer type mismatch");
         }
         bool stored = node.mutableVariable || requiresAddress(&node);
         if (stored) {
             std::string storage = registerName();
-            allocations_ << "    " << storage << " = alloca " << scalarType(declared) << "\n";
-            output_ << "    store " << scalarType(declared) << " " << value.operand << ", ptr " << storage << "\n";
+            allocations_ << "    " << storage << " = alloca " << valueLLVM(value) << "\n";
+            output_ << "    store " << valueLLVM(value) << " " << value.operand << ", ptr " << storage << "\n";
             value.operand = std::move(storage);
         }
         if (node.mutableVariable) {
@@ -1067,28 +1990,76 @@ void Assembler::emitStatement(const ASTNode& node) {
         scopes_.back().emplace(node.token.text, std::move(variable));
     }
     else if (node.type == NodeType::Assignment) {
-        if (node.children[0]->type != NodeType::Identifier && node.children[0]->type != NodeType::Index) {
+        const ASTNode& target = *node.children[0];
+        std::optional<ElementAddress> field;
+        if (target.type == NodeType::MemberAccess) {
+            Value object = emitExpression(*target.children[0]);
+            field = fieldAddress(object, target.token);
+            if (analysisPass_ && (object.operand == selfAddress_ || selfDerived_.contains(object.operand)) && methodOwners_.contains(currentFunction_)) {
+                mutatingMethods_.insert(currentFunction_);
+            }
+        }
+        else if (target.type == NodeType::Identifier) {
+            Binding binding = resolveName(target.token.text, target.qualifiers);
+            if (binding.kind == BindingKind::Field && currentObject_) {
+                Value self{ValueType::Object, selfAddress_};
+                self.arrayType = userTypes_.at(currentObject_).type;
+                self.writable = true;
+                field = fieldAddress(self, target.token);
+                if (analysisPass_ && methodOwners_.contains(currentFunction_)) { mutatingMethods_.insert(currentFunction_); }
+            }
+        }
+        if (!field && target.type != NodeType::Identifier && target.type != NodeType::Index) {
             throw error(node.token, "Assignment requires a variable or array element");
         }
-        Variable variable = findVariable(*node.children[0]);
+        Variable variable;
+        if (field) {
+            variable = {{valueType(*field->type), field->address}, field->writable, true};
+            if (field->type->declaration) { variable.value.arrayType = field->type; }
+        }
+        else if (target.type == NodeType::Index) {
+            ElementAddress element = emitIndexAddress(target);
+            if (!element.writable) { throw error(node.token, "Cannot assign to immutable array"); }
+            if (element.type->element) { throw error(node.token, "Array assignment is not supported"); }
+            variable = {{valueType(*element.type), element.address}, true};
+            if (element.type->declaration) { variable.value.arrayType = element.type; }
+            if (analysisPass_ && selfDerived_.contains(element.address) && methodOwners_.contains(currentFunction_)) {
+                mutatingMethods_.insert(currentFunction_);
+            }
+        }
+        else { variable = findVariable(target); }
         if (!variable.isMutable) {
             throw error(node.token, "Cannot assign to immutable variable '" + node.token.text + "'");
         }
         const Token& assignment = node.operators[0];
         std::string address = variable.value.operand;
-        if (node.children[0]->type == NodeType::Index) {
-            ElementAddress element = emitIndexAddress(*node.children[0]);
-            if (!element.writable) {
-                throw error(node.token, "Cannot assign to immutable array");
+        bool initializingField = field && currentFunction_->type == NodeType::ConstructorDefinition &&
+            selfDerived_.contains(field->address) && !initializedFields_.contains(field->field);
+        if (field && currentFunction_->type == NodeType::ConstructorDefinition &&
+            selfDerived_.contains(field->address)) {
+            if (assignment.text != "=" && !initializedFields_.contains(field->field)) {
+                throw error(node.token, "Field is not initialized");
             }
-            if (element.type->element) {
-                throw error(node.token, "Array assignment is not supported");
-            }
-            address = element.address;
-            variable = {{valueType(*element.type), address}, true};
+            initializedFields_.insert(field->field);
         }
-        else if (variable.value.type == ValueType::Array) {
+        if (variable.value.type == ValueType::Array) {
             throw error(node.token, "Array assignment is not supported");
+        }
+        if (variable.value.type == ValueType::Object) {
+            if (assignment.text != "=") { throw error(node.token, "Object assignment requires '='"); }
+            std::string previousTarget = constructionTarget_;
+            std::string previousReplacement = replacementTarget_;
+            constructionTarget_ = address;
+            if (!initializingField) { replacementTarget_ = address; }
+            Value value = emitExpression(*node.children[1], ValueType::Object);
+            constructionTarget_ = previousTarget;
+            replacementTarget_ = previousReplacement;
+            if (!matches(value, *variable.value.arrayType)) { throw error(node.token, "Assignment type mismatch"); }
+            if (value.operand != address && node.children[1]->type != NodeType::IfExpression) {
+                if (value.temporary) { throw error(node.token, "Object assignment requires direct construction"); }
+                copyObject(variable.value.arrayType, value, node.token, address);
+            }
+            return;
         }
         if (variable.value.type == ValueType::Function) {
             if (assignment.text != "=") {
@@ -1117,7 +2088,11 @@ void Assembler::emitStatement(const ASTNode& node) {
         if (value.type != variable.value.type) {
             throw error(node.token, "Assignment type mismatch");
         }
-        output_ << "    store " << scalarType(value.type) << " " << value.operand << ", ptr " << address << "\n";
+        if (variable.value.type == ValueType::Enum && (!value.arrayType || !variable.value.arrayType ||
+            !TypeHandler::equal(*value.arrayType, *variable.value.arrayType))) {
+            throw error(node.token, "Enum assignment type mismatch");
+        }
+        output_ << "    store " << valueLLVM(value) << " " << value.operand << ", ptr " << address << "\n";
     }
     else if (node.type == NodeType::WhileStatement) {
         std::string conditionBlock = blockName();
@@ -1131,9 +2106,11 @@ void Assembler::emitStatement(const ASTNode& node) {
         }
         output_ << "    br i1 " << condition.operand << ", label %" << bodyBlock << ", label %" << exitBlock << "\n";
         startBlock(bodyBlock);
+        auto fieldsBefore = initializedFields_;
         bool wasUnreachable = unreachableEvaluation_;
         unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant == 0);
         emitBlock(*node.children[1]);
+        initializedFields_ = std::move(fieldsBefore);
         unreachableEvaluation_ = wasUnreachable;
         if (!terminated_) {
             branch(conditionBlock);
@@ -1142,6 +2119,12 @@ void Assembler::emitStatement(const ASTNode& node) {
     }
     else if (node.type == NodeType::Return) {
         Value value{ValueType::Void, ""};
+        std::string previousTarget = constructionTarget_;
+        if ((values_.back().type == ValueType::Object ||
+             (values_.back().type == ValueType::Array && currentFunction_->declaredType &&
+              needsDestruction(*currentFunction_->declaredType))) && values_.back().target.empty()) {
+            constructionTarget_ = "%result";
+        }
         if (!node.children.empty()) {
             value = emitExpression(*node.children[0], values_.back().type);
             if (values_.back().type && value.type != *values_.back().type && canWiden(value.type, *values_.back().type)) {
@@ -1151,15 +2134,58 @@ void Assembler::emitStatement(const ASTNode& node) {
                 throw error(node.token, "Void function cannot be used as a value");
             }
         }
+        constructionTarget_ = previousTarget;
 
         auto& scope = values_.back();
         if (scope.type && *scope.type != value.type) {
             throw error(node.token, "Return type mismatch");
         }
         scope.type = value.type;
+        if (value.type == ValueType::Enum || value.type == ValueType::Object) {
+            if (scope.typeInfo && !TypeHandler::equal(*scope.typeInfo, *value.arrayType)) {
+                throw error(node.token, "Return type mismatch");
+            }
+            scope.typeInfo = value.arrayType;
+            if (scope.target.empty() && !matches(value, *currentFunction_->declaredType)) {
+                throw error(node.token, "Return type mismatch");
+            }
+        }
+        if (value.type == ValueType::Object) {
+            if (!value.temporary && value.operand != "%result" && value.operand != previousTarget &&
+                (!node.children.empty() && node.children[0]->type != NodeType::IfExpression)) {
+                throw error(node.token, "Named object cannot be copied into a return value");
+            }
+            consumeTemporary(value);
+        }
+        if (scope.target.empty() && currentFunction_->type == NodeType::ConstructorDefinition) {
+            for (const ASTNode* field : userTypes_.at(currentObject_).fields) {
+                if (!initializedFields_.contains(field)) { throw error(field->token, "Field is not initialized"); }
+            }
+        }
+        if (scope.target.empty()) {
+            destroyTemporaries();
+            destroyScope(0);
+        }
+        else {
+            destroyTemporaries(scope.temporaryDepth);
+            destroyScope(scope.ownerDepth);
+        }
         if (value.type == ValueType::Array) {
             if (!scope.target.empty() || !TypeHandler::equal(*value.arrayType, *currentFunction_->declaredType)) {
                 throw error(node.token, "Array return type mismatch");
+            }
+            if (needsDestruction(*value.arrayType)) {
+                if (value.operand != "%result") { throw error(node.token, "Copying a destructible array is not permitted"); }
+                consumeTemporary(value);
+                output_ << "    ret void\n";
+                terminated_ = true;
+                return;
+            }
+            if (containsObject(*value.arrayType) && !value.temporary) {
+                std::string storage = registerName();
+                allocations_ << "    " << storage << " = alloca " << llvmType(*value.arrayType) << "\n";
+                copyArray(value.arrayType, value.operand, storage, node.token);
+                value.operand = storage;
             }
             auto result = loadAggregate(value);
             output_ << "    ret " << llvmType(*value.arrayType) << " " << result << "\n";
@@ -1167,11 +2193,11 @@ void Assembler::emitStatement(const ASTNode& node) {
             return;
         }
         if (scope.target.empty()) {
-            if (value.type == ValueType::Void) {
+            if (value.type == ValueType::Void || value.type == ValueType::Object) {
                 output_ << "    ret void\n";
             }
             else {
-                output_ << "    ret " << scalarType(value.type) << " " << value.operand << "\n";
+                output_ << "    ret " << valueLLVM(value) << " " << value.operand << "\n";
             }
             terminated_ = true;
         }
@@ -1205,12 +2231,16 @@ Assembler::Value Assembler::emitIf(const ASTNode& node, bool expression, std::op
     output_ << "    br i1 " << condition.operand << ", label %" << yes << ", label %" << no << "\n";
     if (expression) {
         values_.push_back({merge, expected, {}});
+        values_.back().ownerDepth = owners_.size();
+        values_.back().temporaryDepth = temporaries_.size();
     }
     bool wasUnreachable = unreachableEvaluation_;
+    auto fieldsBefore = initializedFields_;
     unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant == 0);
     startBlock(yes);
     emitBlock(*node.children[1]);
     bool yesFalls = !terminated_;
+    auto fieldsYes = initializedFields_;
     if (yesFalls) {
         if (expression) {
             throw error(node.token, "If expression has a path without a value");
@@ -1218,11 +2248,19 @@ Assembler::Value Assembler::emitIf(const ASTNode& node, bool expression, std::op
         branch(merge);
     }
     startBlock(no);
+    initializedFields_ = fieldsBefore;
     unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant != 0);
     if (node.children.size() == 3) {
         emitBlock(*node.children[2]);
     }
     bool noFalls = !terminated_;
+    if (yesFalls && noFalls) {
+        for (auto it = initializedFields_.begin(); it != initializedFields_.end();) {
+            if (!fieldsYes.contains(*it)) { it = initializedFields_.erase(it); }
+            else { ++it; }
+        }
+    }
+    else if (yesFalls) { initializedFields_ = std::move(fieldsYes); }
     if (noFalls) {
         if (expression) {
             throw error(node.token, "If expression has a path without a value");
@@ -1239,7 +2277,9 @@ Assembler::Value Assembler::emitIf(const ASTNode& node, bool expression, std::op
         startBlock(merge);
         std::string result = registerName();
         output_ << "    " << result << " = phi ";
-        output_ << scalarType(*scope.type) << " ";
+        if (scope.type == ValueType::Object) { output_ << "ptr "; }
+        else if (scope.typeInfo) { output_ << llvmType(*scope.typeInfo) << " "; }
+        else { output_ << scalarType(*scope.type) << " "; }
         for (std::size_t i = 0; i < scope.incoming.size(); ++i) {
             if (i != 0) {
                 output_ << ", ";
@@ -1247,7 +2287,9 @@ Assembler::Value Assembler::emitIf(const ASTNode& node, bool expression, std::op
             output_ << "[ " << scope.incoming[i].first << ", %" << scope.incoming[i].second << " ]";
         }
         output_ << "\n";
-        return {*scope.type, result};
+        Value value{*scope.type, result};
+        value.arrayType = scope.typeInfo;
+        return value;
     }
     if (yesFalls || noFalls) {
         startBlock(merge);
@@ -1297,7 +2339,19 @@ Assembler::Value Assembler::numericLiteral(const Token& token, std::optional<Val
         result.floatingConstant = value;
         return result;
     }
-    BigInteger value(token.text);
+    BigInteger value;
+    if (token.text.starts_with("0x") || token.text.starts_with("0X")) {
+        for (std::size_t i = 2; i < token.text.size(); ++i) {
+            char c = token.text[i];
+            int digit = c - '0';
+            if (c >= 'a' && c <= 'f') { digit = c - 'a' + 10; }
+            else if (c >= 'A' && c <= 'F') { digit = c - 'A' + 10; }
+            value = value * 16 + digit;
+        }
+    }
+    else {
+        value = BigInteger(token.text);
+    }
     if (negative) {
         value = -value;
     }
@@ -1360,6 +2414,20 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
     }
     if (node.type == NodeType::Identifier) {
         Binding binding = resolveName(node.token.text, node.qualifiers);
+        if (binding.kind == BindingKind::Field && currentObject_) {
+            Value self{ValueType::Object, selfAddress_};
+            self.arrayType = userTypes_.at(currentObject_).type;
+            self.writable = true;
+            return readField(fieldAddress(self, node.token));
+        }
+        if (binding.kind == BindingKind::EnumMember) {
+            if (binding.symbol->owner->declaration->functionEnum) {
+                FunctionSymbol function = enumFunction(*binding.symbol, node.token);
+                std::vector<std::unique_ptr<ASTNode>> arguments;
+                return emitFunctionCall(*function.function, "@" + function.symbol, node.token, arguments, true);
+            }
+            return enumValue(*binding.symbol, node.token);
+        }
         if (binding.kind == BindingKind::OuterVariable) {
             captureError(node.token);
         }
@@ -1384,7 +2452,7 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
             }
             return value;
         }
-        if (binding.kind == BindingKind::Function) {
+        if (binding.kind == BindingKind::Function || binding.kind == BindingKind::Method) {
             return emitCall(node);
         }
         throw error(node.token, "Undeclared identifier '" + node.token.text + "'");
@@ -1392,14 +2460,23 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
     if (node.type == NodeType::FunctionCall) {
         return emitCall(node);
     }
+    if (node.type == NodeType::MethodCall) { return emitMethodCall(node); }
+    if (node.type == NodeType::MemberAccess) {
+        return readField(fieldAddress(emitExpression(*node.children[0]), node.token));
+    }
     if (node.type == NodeType::Index) {
         ElementAddress element = emitIndexAddress(node);
+        if (valueType(*element.type) == ValueType::Object) {
+            return {ValueType::Object, element.address, std::nullopt, element.type, element.writable};
+        }
         if (element.type->element) {
             return {ValueType::Array, element.address, std::nullopt, element.type, element.writable};
         }
         std::string result = registerName();
         output_ << "    " << result << " = load " << llvmType(*element.type) << ", ptr " << element.address << "\n";
-        return {valueType(*element.type), result};
+        Value value{valueType(*element.type), result};
+        if (element.type->declaration) { value.arrayType = element.type; }
+        return value;
     }
     if (node.type == NodeType::IfExpression) {
         return emitIf(node, true, expected);
@@ -1612,6 +2689,18 @@ Assembler::Value Assembler::widen(Value value, ValueType target, const Token& to
 
 Assembler::Value Assembler::emitBinary(const Token& token, Value left, Value right) {
     const std::string& op = token.text;
+    if (left.type == ValueType::Enum || right.type == ValueType::Enum) {
+        if (left.type != right.type || !left.arrayType || !right.arrayType ||
+            !TypeHandler::equal(*left.arrayType, *right.arrayType) || (op != "==" && op != "!=")) {
+            throw error(token, "Enum operand type mismatch");
+        }
+        ValueType base = valueType(*left.arrayType->declaration->declaredType);
+        left.type = base;
+        right.type = base;
+        left.arrayType.reset();
+        right.arrayType.reset();
+        return emitBinary(token, std::move(left), std::move(right));
+    }
     if (left.type != right.type) {
         if (canWiden(left.type, right.type)) {
             left = widen(std::move(left), right.type, token);

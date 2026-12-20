@@ -1,0 +1,23 @@
+mut int copies = 0;
+
+struct Number {
+    int value;
+    Number(int n) {
+        value = n;
+    }
+    Number(Number other) {
+        value = other.value;
+        copies += 1;
+    }
+}
+
+int sum(Array<Number, 2> values) {
+    return values[0].value + values[1].value;
+}
+
+int main() {
+    Array<Number, 2> a = {Number(10), Number(28)};
+    Array<Number, 2> b = a;
+    int result = sum(b);
+    return result + copies;
+}

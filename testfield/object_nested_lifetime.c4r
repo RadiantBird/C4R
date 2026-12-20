@@ -1,0 +1,29 @@
+mut int destroyed = 0;
+
+struct Part {
+    int value = 1;
+    ~Part() {
+        destroyed += 1;
+    }
+}
+
+struct Pair {
+    Part first;
+    Part second;
+    ~Pair() {
+        destroyed += 10;
+    }
+}
+
+int run() {
+    Pair p {};
+    {
+        Pair q {};
+        return 18;
+    }
+}
+
+int main() {
+    int result = run();
+    return result + destroyed;
+}

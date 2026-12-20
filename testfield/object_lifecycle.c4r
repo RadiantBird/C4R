@@ -1,0 +1,32 @@
+mut int destroyed = 0;
+
+struct Counter {
+    mut int value;
+    Counter(int n) {
+        value = n;
+    }
+    int get() {
+        return value;
+    }
+    void increment() {
+        value += 1;
+    }
+    ~Counter() {
+        destroyed += 1;
+    }
+}
+
+Counter make(int n) {
+    return Counter(n);
+}
+
+int run() {
+    mut Counter c = make(39);
+    c.increment();
+    return c.get();
+}
+
+int main() {
+    int result = run();
+    return result + destroyed + 1;
+}

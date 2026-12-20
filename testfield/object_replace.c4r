@@ -1,0 +1,22 @@
+mut int destroyed = 0;
+
+struct Item {
+    mut int value;
+    Item(int n) {
+        value = n;
+    }
+    ~Item() {
+        destroyed += 1;
+    }
+}
+
+Item make(int n) {
+    return Item(n);
+}
+
+int main() {
+    mut Item item = Item(10);
+    item = Item(item.value + 10);
+    item = make(item.value + 12);
+    return item.value + destroyed * 5;
+}

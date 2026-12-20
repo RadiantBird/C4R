@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BigInteger.hpp"
+#include "Token.hpp"
 #include <array>
 #include <memory>
 #include <optional>
@@ -11,10 +12,11 @@
 namespace c4r {
 
 enum class ScalarKind {
-    Int32, Int = Int32, Int8, Int16, Int64, UInt8, UInt16, UInt32, UInt64, Float, Double, Bool, UniChar, Void, Array, Function
+    Int32, Int = Int32, Int8, Int16, Int64, UInt8, UInt16, UInt32, UInt64, Float, Double, Bool, UniChar, Void, Array, Function, Object, Enum
 };
 
 struct TypeInfo;
+struct ASTNode;
 
 struct ScalarType {
     ScalarKind kind;
@@ -77,6 +79,10 @@ struct TypeInfo {
     bool inferred = false;
     ScalarKind scalar = ScalarKind::Int32;
     std::string parameterName;
+    std::vector<Token> qualifiers;
+    const ASTNode* declaration = nullptr;
+    std::string userName;
+    bool userEnum = false;
 };
 
 } // namespace c4r

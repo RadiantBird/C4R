@@ -1,0 +1,13 @@
+struct Data {
+    mut Array<int, 2> values = {10, 20};
+    void update() {
+        values[0] += 2;
+    }
+}
+
+int main() {
+    mut Data d {};
+    d.update();
+    d.values[1] += 10;
+    return d.values[0] + d.values[1];
+}

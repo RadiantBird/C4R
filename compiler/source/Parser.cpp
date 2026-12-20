@@ -17,6 +17,12 @@ Parser::Parser(std::vector<Token> tokens) : tokens_(std::move(tokens)) {
     if (tokens_.empty() || tokens_.back().type != EndOfFile) {
         throw std::invalid_argument("Token stream must end with EOF");
     }
+    for (std::size_t i = 0; i + 1 < tokens_.size(); ++i) {
+        if ((tokens_[i].text == "class" || tokens_[i].text == "struct" || tokens_[i].text == "enum") &&
+            tokens_[i + 1].type == Identifier) {
+            declaredTypeNames_.push_back(tokens_[i + 1].text);
+        }
+    }
 }
 
 std::unique_ptr<ASTNode> Parser::parse() {
@@ -68,8 +74,12 @@ std::unique_ptr<ASTNode> Parser::parseNamespace() {
     }
     consume(Punctuation, "{", "Expected '{'");
     auto node = makeNode(NodeType::NamespaceDefinition, prefix.value_or(current()));
+    AccessLevel access = AccessLevel::Public;
     while (current().type != EndOfFile && current().text != "}") {
-        node->children.push_back(parseNamespaceMember());
+        auto member = parseScopedMember(access, nullptr);
+        if (member) {
+            node->children.push_back(std::move(member));
+        }
     }
     Token close = consume(Punctuation, "}", "Expected '}'");
     bool suffix = false;
@@ -96,6 +106,152 @@ std::unique_ptr<ASTNode> Parser::parseNamespace() {
     else if (!prefix) {
         error("Expected postfix namespace name");
     }
+    return node;
+}
+
+AccessLevel Parser::parseAccess() {
+    if (current().text == "public") { ++position_; return AccessLevel::Public; }
+    if (current().text == "private") { ++position_; return AccessLevel::Private; }
+    if (current().text == "friend") { ++position_; return AccessLevel::Friend; }
+    if (current().text == "foe") { ++position_; return AccessLevel::Foe; }
+    return AccessLevel::Default;
+}
+
+std::unique_ptr<ASTNode> Parser::parseScopedMember(AccessLevel& access, const Token* owner) {
+    AccessLevel explicitAccess = parseAccess();
+    if (explicitAccess == AccessLevel::Public || explicitAccess == AccessLevel::Private) {
+        if (current().text == ":") {
+            ++position_;
+            access = explicitAccess;
+            return {};
+        }
+    }
+    else if (explicitAccess == AccessLevel::Friend || explicitAccess == AccessLevel::Foe) {
+        Token target = consume(Identifier, "", "Expected access target");
+        auto rule = makeNode(NodeType::AccessRule, target);
+        rule->access = explicitAccess;
+        consume(Punctuation, ";", "Expected ';'");
+        return rule;
+    }
+    std::unique_ptr<ASTNode> member;
+    if (owner) {
+        member = parseObjectMember(*owner);
+    }
+    else {
+        member = parseNamespaceMember();
+    }
+    member->access = access;
+    if (explicitAccess != AccessLevel::Default) {
+        member->access = explicitAccess;
+    }
+    return member;
+}
+
+std::unique_ptr<ASTNode> Parser::parseObjectMember(const Token& owner) {
+    if (current().text == "class" || current().text == "struct" || current().text == "enum") {
+        return parseStatement();
+    }
+    bool destructor = current().text == "~";
+    if (destructor) {
+        ++position_;
+    }
+    if (destructor || (current().text == owner.text && tokens_[position_ + 1].text == "(")) {
+        Token name = consume(Identifier, "", "Expected constructor or destructor name");
+        if (name.text != owner.text) {
+            error("Destructor name must match its type");
+        }
+        auto result = parseFunction(std::make_shared<TypeInfo>(), name,
+            NodeType::FunctionDefinition);
+        result->type = NodeType::ConstructorDefinition;
+        if (destructor) {
+            result->type = NodeType::DestructorDefinition;
+        }
+        result->declaredType->isVoid = true;
+        if (destructor && result->children.size() != 1) {
+            error("Destructor cannot have parameters");
+        }
+        return result;
+    }
+    return parseDeclaration(true);
+}
+
+std::unique_ptr<ASTNode> Parser::parseTypeDefinition() {
+    Token kind = tokens_[position_++];
+    Token name = consume(Identifier, "", "Expected type name");
+    NodeType type = NodeType::ClassDefinition;
+    AccessLevel access = AccessLevel::Private;
+    if (kind.text == "struct") {
+        type = NodeType::StructDefinition;
+        access = AccessLevel::Public;
+    }
+    auto node = makeNode(type, name);
+    consume(Punctuation, "{", "Expected '{'");
+    while (current().type != EndOfFile && current().text != "}") {
+        auto member = parseScopedMember(access, &name);
+        if (member) {
+            node->children.push_back(std::move(member));
+        }
+    }
+    consume(Punctuation, "}", "Expected '}'");
+    if (current().text == ";") { ++position_; }
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseEnumDefinition() {
+    ++position_;
+    Token name = consume(Identifier, "", "Expected enum name");
+    auto node = makeNode(NodeType::EnumDefinition, name);
+    node->declaredType = std::make_shared<TypeInfo>();
+    if (current().text == ":") {
+        ++position_;
+        if (current().text == "function") {
+            ++position_;
+            node->functionEnum = true;
+        }
+        node->declaredType = parseType();
+    }
+    consume(Punctuation, "{", "Expected '{'");
+    AccessLevel access = AccessLevel::Public;
+    while (current().type != EndOfFile && current().text != "}") {
+        AccessLevel explicitAccess = parseAccess();
+        if ((explicitAccess == AccessLevel::Public || explicitAccess == AccessLevel::Private) && current().text == ":") {
+            ++position_;
+            access = explicitAccess;
+            continue;
+        }
+        if (explicitAccess == AccessLevel::Friend || explicitAccess == AccessLevel::Foe) {
+            auto rule = makeNode(NodeType::AccessRule, consume(Identifier, "", "Expected access target"));
+            rule->access = explicitAccess;
+            consume(Punctuation, ";", "Expected ';'");
+            node->children.push_back(std::move(rule));
+            continue;
+        }
+        auto member = makeNode(NodeType::EnumMember, consume(Identifier, "", "Expected enum member"));
+        member->access = access;
+        if (explicitAccess != AccessLevel::Default) { member->access = explicitAccess; }
+        if (current().text == "=") {
+            ++position_;
+            if (node->functionEnum && current().text == "var") {
+                ++position_;
+                Token function = consume(Identifier, "", "Expected function name");
+                auto expression = parseFunction(node->declaredType, function, NodeType::FunctionExpression);
+                for (std::size_t i = 0; i + 1 < expression->children.size(); ++i) {
+                    if (expression->children[i]->declaredType->inferred) {
+                        expression->children[i]->declaredType = node->declaredType;
+                    }
+                }
+                member->children.push_back(std::move(expression));
+            }
+            else {
+                member->children.push_back(parseExpression());
+            }
+        }
+        node->children.push_back(std::move(member));
+        if (current().text != ",") { break; }
+        ++position_;
+    }
+    consume(Punctuation, "}", "Expected '}'");
+    if (current().text == ";") { ++position_; }
     return node;
 }
 
@@ -128,6 +284,12 @@ Token Parser::consume(TokenType type, std::string_view text, const std::string& 
 }
 
 std::unique_ptr<ASTNode> Parser::parseStatement() {
+    if (current().text == "class" || current().text == "struct") {
+        return parseTypeDefinition();
+    }
+    if (current().text == "enum") {
+        return parseEnumDefinition();
+    }
     if (current().type == Keyword && current().text == "capture") {
         auto node = makeNode(NodeType::CaptureDeclaration, tokens_[position_++]);
         for (;;) {
@@ -162,7 +324,13 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
     if (current().type == Punctuation && current().text == "{") {
         return parseBlock();
     }
-    if (current().type == Identifier && current().text != "Array" && current().text != "unsigned" && tokens_[position_ + 1].type != Identifier) {
+    std::size_t afterName = position_ + 1;
+    while (afterName + 1 < tokens_.size() && tokens_[afterName].type == ScopeResolution &&
+           tokens_[afterName + 1].type == Identifier) {
+        afterName += 2;
+    }
+    if (current().type == Identifier && current().text != "Array" && current().text != "unsigned" &&
+        tokens_[afterName].type != Identifier) {
         std::size_t start = position_;
         Token name = current();
         auto target = parseIndexes(parseCall(parseName()));
@@ -228,7 +396,7 @@ std::unique_ptr<ASTNode> Parser::parseIf(bool expression) {
     return node;
 }
 
-std::unique_ptr<ASTNode> Parser::parseDeclaration() {
+std::unique_ptr<ASTNode> Parser::parseDeclaration(bool field) {
     bool isMutable = false;
     bool isConstant = false;
     if (current().type == Keyword && current().text == "mut") {
@@ -262,16 +430,25 @@ std::unique_ptr<ASTNode> Parser::parseDeclaration() {
     if (type->isVoid) {
         error("Variable cannot have void type");
     }
-    consume(Operator, "=", "Expected '='");
     auto declaration = makeNode(NodeType::VariableDeclaration, name);
     declaration->mutableVariable = isMutable;
     declaration->constantVariable = isConstant;
     declaration->declaredType = std::move(type);
-    if (current().type == Punctuation && current().text == "{") {
+    if (field && current().text == ";") {
+        ++position_;
+        return declaration;
+    }
+    if (current().text == "{") {
         declaration->children.push_back(parseInitializer());
     }
     else {
+        consume(Operator, "=", "Expected '='");
+        if (current().text == "{") {
+            declaration->children.push_back(parseInitializer());
+        }
+        else {
         declaration->children.push_back(parseExpression());
+        }
     }
     consume(Punctuation, ";", "Expected ';'");
     return declaration;
@@ -355,7 +532,13 @@ std::shared_ptr<TypeInfo> Parser::parseType() {
     }
     if (current().type == Identifier && current().text != "Array") {
         auto type = std::make_shared<TypeInfo>();
-        type->parameterName = tokens_[position_++].text;
+        Token name = tokens_[position_++];
+        while (current().type == ScopeResolution) {
+            type->qualifiers.push_back(std::move(name));
+            ++position_;
+            name = consume(Identifier, "", "Expected type name");
+        }
+        type->parameterName = name.text;
         return type;
     }
     consume(Identifier, "Array", "Expected type");
@@ -396,7 +579,14 @@ std::unique_ptr<ASTNode> Parser::parseInitializer() {
 }
 
 std::unique_ptr<ASTNode> Parser::parseIndexes(std::unique_ptr<ASTNode> base) {
-    while (current().type == Punctuation && current().text == "[") {
+    while (current().text == "[" || current().text == ".") {
+        if (current().text == ".") {
+            ++position_;
+            auto member = makeNode(NodeType::MemberAccess, consume(Identifier, "", "Expected member name"));
+            member->children.push_back(std::move(base));
+            base = parseCall(std::move(member));
+            continue;
+        }
         auto node = makeNode(NodeType::Index, tokens_[position_++]);
         node->children.push_back(std::move(base));
         node->children.push_back(parseExpression());
@@ -411,7 +601,9 @@ std::unique_ptr<ASTNode> Parser::parseCall(std::unique_ptr<ASTNode> base) {
     if (current().text == "<") {
         const auto saved = position_++;
         while (TypeHandler::find(current().text) || current().text == "unsigned" || current().text == "Array" ||
-               std::find(typeNames_.begin(), typeNames_.end(), current().text) != typeNames_.end()) {
+               std::find(typeNames_.begin(), typeNames_.end(), current().text) != typeNames_.end() ||
+               std::find(declaredTypeNames_.begin(), declaredTypeNames_.end(), current().text) != declaredTypeNames_.end() ||
+               (current().type == Identifier && tokens_[position_ + 1].type == ScopeResolution)) {
             types.push_back(parseType());
             if (current().text != ",") {
                 break;
@@ -429,6 +621,10 @@ std::unique_ptr<ASTNode> Parser::parseCall(std::unique_ptr<ASTNode> base) {
     }
     if (current().type == Punctuation && current().text == "(") {
         auto call = makeNode(NodeType::FunctionCall, base->token);
+        if (base->type == NodeType::MemberAccess) {
+            call->type = NodeType::MethodCall;
+            call->receiver = std::move(base->children[0]);
+        }
         call->qualifiers = std::move(base->qualifiers);
         call->typeArguments = std::move(types);
         ++position_;

@@ -1,0 +1,18 @@
+struct Point {
+    int value;
+    Point(int n) {
+        value = n;
+    }
+    T identity<T>(T x) {
+        return x;
+    }
+}
+
+int get<T>(T point) {
+    return point.value;
+}
+
+int main() {
+    Point p = Point(20);
+    return get<Point>(Point(20)) + p.identity<int>(22);
+}

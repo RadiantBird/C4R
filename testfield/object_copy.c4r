@@ -1,0 +1,15 @@
+struct Number {
+    mut int value;
+    Number(int n) {
+        value = n;
+    }
+    Number(Number other) {
+        value = other.value;
+    }
+}
+
+int main() {
+    Number a = Number(42);
+    Number b = a;
+    return b.value;
+}
