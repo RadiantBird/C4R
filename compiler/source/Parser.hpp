@@ -1,0 +1,58 @@
+#pragma once
+
+#include "AST.hpp"
+#include <vector>
+
+namespace c4r {
+
+class Parser {
+public:
+    explicit Parser(std::vector<Token> tokens);
+
+    std::unique_ptr<ASTNode> parse();
+
+private:
+    std::vector<Token> tokens_;
+    std::vector<std::string> typeNames_;
+    std::size_t position_ = 0;
+
+    const Token& current() const;
+
+    static std::unique_ptr<ASTNode> makeNode(NodeType type, const Token& token);
+
+    [[noreturn]] void error(const std::string& message) const;
+
+    Token consume(TokenType type, std::string_view text, const std::string& message);
+
+    std::unique_ptr<ASTNode> parseStatement();
+
+    std::unique_ptr<ASTNode> parseBlock();
+
+    std::unique_ptr<ASTNode> parseIf(bool expression);
+
+    std::unique_ptr<ASTNode> parseDeclaration();
+
+    std::unique_ptr<ASTNode> parseFunction(std::shared_ptr<TypeInfo> type, const Token& name, NodeType kind);
+
+    std::shared_ptr<TypeInfo> parseType();
+
+    std::unique_ptr<ASTNode> parseInitializer();
+
+    std::unique_ptr<ASTNode> parseIndexes(std::unique_ptr<ASTNode> base);
+
+    std::unique_ptr<ASTNode> parseCall(std::unique_ptr<ASTNode> base);
+
+    std::unique_ptr<ASTNode> parseExpression();
+
+    std::unique_ptr<ASTNode> parseComparison();
+
+    std::unique_ptr<ASTNode> parseSum();
+
+    std::unique_ptr<ASTNode> parseTerm();
+
+    std::unique_ptr<ASTNode> parseUnary();
+
+    std::unique_ptr<ASTNode> parsePrimary();
+};
+
+} // namespace c4r

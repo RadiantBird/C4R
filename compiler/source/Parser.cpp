@@ -1,0 +1,469 @@
+#include "Parser.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace c4r {
+
+Parser::Parser(std::vector<Token> tokens) : tokens_(std::move(tokens)) {
+    if (tokens_.empty() || tokens_.back().type != EndOfFile) {
+        throw std::invalid_argument("Token stream must end with EOF");
+    }
+}
+
+std::unique_ptr<ASTNode> Parser::parse() {
+    auto program = makeNode(NodeType::Program, current());
+    while (current().type != EndOfFile) {
+        program->children.push_back(parseStatement());
+    }
+    return program;
+}
+
+const Token& Parser::current() const { return tokens_[position_]; }
+
+std::unique_ptr<ASTNode> Parser::makeNode(NodeType type, const Token& token) {
+    return std::make_unique<ASTNode>(type, token, std::vector<std::unique_ptr<ASTNode>>{}, std::vector<Token>{});
+}
+
+[[noreturn]] void Parser::error(const std::string& message) const {
+    throw std::runtime_error(message + " at " + std::to_string(current().line) + ":" + std::to_string(current().column));
+}
+
+Token Parser::consume(TokenType type, std::string_view text, const std::string& message) {
+    if (current().type != type || (!text.empty() && current().text != text)) {
+        error(message);
+    }
+    return tokens_[position_++];
+}
+
+std::unique_ptr<ASTNode> Parser::parseStatement() {
+    if (current().type == Keyword && current().text == "capture") {
+        auto node = makeNode(NodeType::CaptureDeclaration, tokens_[position_++]);
+        for (;;) {
+            node->operators.push_back(consume(Identifier, "", "Expected capture name"));
+            if (current().text != ",") {
+                break;
+            }
+            ++position_;
+        }
+        consume(Punctuation, ";", "Expected ';'");
+        return node;
+    }
+    if (current().type == Keyword && current().text == "while") {
+        auto node = makeNode(NodeType::WhileStatement, tokens_[position_++]);
+        consume(Punctuation, "(", "Expected '('");
+        node->children.push_back(parseExpression());
+        consume(Punctuation, ")", "Expected ')'");
+        node->children.push_back(parseBlock());
+        return node;
+    }
+    if (current().type == Keyword && current().text == "if") {
+        return parseIf(false);
+    }
+    if (current().type == Keyword && current().text == "return") {
+        auto node = makeNode(NodeType::Return, tokens_[position_++]);
+        if (current().text != ";") {
+            node->children.push_back(parseExpression());
+        }
+        consume(Punctuation, ";", "Expected ';'");
+        return node;
+    }
+    if (current().type == Punctuation && current().text == "{") {
+        return parseBlock();
+    }
+    if (current().type == Identifier && current().text != "Array" && current().text != "unsigned" && tokens_[position_ + 1].type != Identifier) {
+        std::size_t start = position_;
+        Token name = tokens_[position_++];
+        auto target = parseIndexes(parseCall(makeNode(NodeType::Identifier, name)));
+        if (current().type != Operator || (current().text != "=" && current().text != "+=" &&
+            current().text != "-=" && current().text != "*=" && current().text != "/=" && current().text != "%=")) {
+            position_ = start;
+            auto node = makeNode(NodeType::ExpressionStatement, name);
+            node->children.push_back(parseExpression());
+            consume(Punctuation, ";", "Expected ';'");
+            return node;
+        }
+        auto node = makeNode(NodeType::Assignment, name);
+        node->operators.push_back(tokens_[position_++]);
+        node->children.push_back(std::move(target));
+        node->children.push_back(parseExpression());
+        consume(Punctuation, ";", "Expected ';'");
+        return node;
+    }
+    if (current().type == Integer || current().type == Floating || current().type == Character || (current().type == Operator && current().text == "-") ||
+        (current().type == Punctuation && current().text == "(")) {
+        auto node = makeNode(NodeType::ExpressionStatement, current());
+        node->children.push_back(parseExpression());
+        consume(Punctuation, ";", "Expected ';'");
+        return node;
+    }
+    return parseDeclaration();
+}
+
+std::unique_ptr<ASTNode> Parser::parseBlock() {
+    auto node = makeNode(NodeType::Block, consume(Punctuation, "{", "Expected '{'"));
+    while (current().type != EndOfFile && current().text != "}") {
+        node->children.push_back(parseStatement());
+    }
+    consume(Punctuation, "}", "Expected '}'");
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseIf(bool expression) {
+    Token token = consume(Keyword, "if", "Expected 'if'");
+    NodeType type = NodeType::IfStatement;
+    if (expression) {
+        type = NodeType::IfExpression;
+    }
+    auto node = makeNode(type, token);
+    consume(Punctuation, "(", "Expected '('");
+    node->children.push_back(parseExpression());
+    consume(Punctuation, ")", "Expected ')'");
+    node->children.push_back(parseBlock());
+    if (current().type == Keyword && current().text == "else") {
+        ++position_;
+        if (current().type == Keyword && current().text == "if") {
+            auto block = makeNode(NodeType::Block, current());
+            block->children.push_back(parseIf(false));
+            node->children.push_back(std::move(block));
+        }
+        else {
+            node->children.push_back(parseBlock());
+        }
+    }
+    else if (expression) {
+        error("If expression requires else");
+    }
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseDeclaration() {
+    bool isMutable = false;
+    bool isConstant = false;
+    if (current().type == Keyword && current().text == "mut") {
+        ++position_;
+        isMutable = true;
+    }
+    else if (current().type == Keyword && current().text == "const") {
+        ++position_;
+        isConstant = true;
+    }
+    std::shared_ptr<TypeInfo> type;
+    if (current().type == Keyword && current().text == "function") {
+        ++position_;
+        if (current().type != Keyword || (current().text != "auto" && current().text != "var" && current().text != "let")) {
+            throw std::runtime_error("Error: 'function' belongs in a variable or constant declaration, not a function definition.");
+        }
+        ++position_;
+        type = std::make_shared<TypeInfo>();
+        type->isFunction = true;
+    }
+    else {
+        type = parseType();
+    }
+    Token name = consume(Identifier, "", "Expected identifier");
+    if (current().text == "(" || current().text == "<") {
+        if (isMutable || type->isFunction) {
+            error("Function definitions cannot be mutable");
+        }
+        return parseFunction(std::move(type), name, NodeType::FunctionDefinition);
+    }
+    if (type->isVoid) {
+        error("Variable cannot have void type");
+    }
+    consume(Operator, "=", "Expected '='");
+    auto declaration = makeNode(NodeType::VariableDeclaration, name);
+    declaration->mutableVariable = isMutable;
+    declaration->constantVariable = isConstant;
+    declaration->declaredType = std::move(type);
+    if (current().type == Punctuation && current().text == "{") {
+        declaration->children.push_back(parseInitializer());
+    }
+    else {
+        declaration->children.push_back(parseExpression());
+    }
+    consume(Punctuation, ";", "Expected ';'");
+    return declaration;
+}
+
+std::unique_ptr<ASTNode> Parser::parseFunction(std::shared_ptr<TypeInfo> type, const Token& name, NodeType kind) {
+    auto function = makeNode(kind, name);
+    function->declaredType = std::move(type);
+    const auto scopeStart = typeNames_.size();
+    if (current().text == "<") {
+        if (kind == NodeType::FunctionExpression) {
+            error("Generic function expressions are not supported");
+        }
+        ++position_;
+        for (;;) {
+            Token parameter = consume(Identifier, "", "Expected type parameter");
+            if (parameter.text == "Array" || std::find(typeNames_.begin() + scopeStart, typeNames_.end(), parameter.text) != typeNames_.end()) {
+                error("Invalid or duplicate type parameter '" + parameter.text + "'");
+            }
+            typeNames_.push_back(parameter.text);
+            function->typeParameters.push_back(std::move(parameter));
+            if (current().text != ",") {
+                break;
+            }
+            ++position_;
+        }
+        consume(Operator, ">", "Expected '>'");
+    }
+    consume(Punctuation, "(", "Expected '('");
+    if (current().text != ")") {
+        for (;;) {
+            bool mutableParameter = false;
+            if (current().type == Keyword && current().text == "mut") {
+                ++position_;
+                mutableParameter = true;
+            }
+            auto parameterType = parseType();
+            Token parameterName = consume(Identifier, "", "Expected parameter name");
+            auto parameter = makeNode(NodeType::Parameter, parameterName);
+            parameter->declaredType = std::move(parameterType);
+            parameter->mutableVariable = mutableParameter;
+            function->children.push_back(std::move(parameter));
+            if (current().text != ",") {
+                break;
+            }
+            ++position_;
+        }
+    }
+    consume(Punctuation, ")", "Expected ')'");
+    function->children.push_back(parseBlock());
+    typeNames_.resize(scopeStart);
+    return function;
+}
+
+std::shared_ptr<TypeInfo> Parser::parseType() {
+    if (current().type == Keyword && current().text == "void") {
+        ++position_;
+        auto type = std::make_shared<TypeInfo>();
+        type->isVoid = true;
+        return type;
+    }
+    std::string scalarName = current().text;
+    std::size_t scalarTokens = 1;
+    if (scalarName == "unsigned" && position_ + 1 < tokens_.size()) {
+        scalarName += " " + tokens_[position_ + 1].text;
+        scalarTokens = 2;
+    }
+    auto scalar = TypeHandler::find(scalarName);
+    if (scalar) {
+        auto type = std::make_shared<TypeInfo>();
+        type->scalar = *scalar;
+        type->isBool = *scalar == ScalarKind::Bool;
+        position_ += scalarTokens;
+        return type;
+    }
+    if (current().type == Keyword && (current().text == "auto" || current().text == "var" || current().text == "let")) {
+        ++position_;
+        auto type = std::make_shared<TypeInfo>();
+        type->inferred = true;
+        return type;
+    }
+    if (current().type == Identifier && current().text != "Array") {
+        auto type = std::make_shared<TypeInfo>();
+        type->parameterName = tokens_[position_++].text;
+        return type;
+    }
+    consume(Identifier, "Array", "Expected type");
+    consume(Operator, "<", "Expected '<'");
+    auto element = parseType();
+    if (element->isVoid) {
+        error("Array element cannot have void type");
+    }
+    consume(Punctuation, ",", "Expected ','");
+    Token length = consume(Integer, "", "Expected positive array length");
+    std::size_t size = 0;
+    auto parsed = std::from_chars(length.text.data(), length.text.data() + length.text.size(), size);
+    if (parsed.ec != std::errc{} || size == 0 || size > 2147483647) {
+        throw std::runtime_error("Invalid array length at " + std::to_string(length.line) + ":" + std::to_string(length.column));
+    }
+    consume(Operator, ">", "Expected '>'");
+    return std::make_shared<TypeInfo>(std::move(element), size);
+}
+
+std::unique_ptr<ASTNode> Parser::parseInitializer() {
+    auto node = makeNode(NodeType::ArrayInitializer, consume(Punctuation, "{", "Expected '{'"));
+    if (current().text != "}") {
+        for (;;) {
+            if (current().text == "{") {
+                node->children.push_back(parseInitializer());
+            }
+            else {
+                node->children.push_back(parseExpression());
+            }
+            if (current().text != ",") {
+                break;
+            }
+            ++position_;
+        }
+    }
+    consume(Punctuation, "}", "Expected '}'");
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseIndexes(std::unique_ptr<ASTNode> base) {
+    while (current().type == Punctuation && current().text == "[") {
+        auto node = makeNode(NodeType::Index, tokens_[position_++]);
+        node->children.push_back(std::move(base));
+        node->children.push_back(parseExpression());
+        consume(Punctuation, "]", "Expected ']'");
+        base = std::move(node);
+    }
+    return base;
+}
+
+std::unique_ptr<ASTNode> Parser::parseCall(std::unique_ptr<ASTNode> base) {
+    std::vector<std::shared_ptr<TypeInfo>> types;
+    if (current().text == "<") {
+        const auto saved = position_++;
+        while (TypeHandler::find(current().text) || current().text == "unsigned" || current().text == "Array" ||
+               std::find(typeNames_.begin(), typeNames_.end(), current().text) != typeNames_.end()) {
+            types.push_back(parseType());
+            if (current().text != ",") {
+                break;
+            }
+            ++position_;
+            if (current().text == ">") {
+                error("Expected type argument");
+            }
+        }
+        if (types.empty() || current().text != ">" || tokens_[position_ + 1].text != "(") {
+            position_ = saved;
+            return base;
+        }
+        ++position_;
+    }
+    if (current().type == Punctuation && current().text == "(") {
+        auto call = makeNode(NodeType::FunctionCall, base->token);
+        call->typeArguments = std::move(types);
+        ++position_;
+        if (current().text != ")") {
+            for (;;) {
+                call->children.push_back(parseExpression());
+                if (current().text != ",") {
+                    break;
+                }
+                ++position_;
+            }
+        }
+        consume(Punctuation, ")", "Expected ')'");
+        return call;
+    }
+    return base;
+}
+
+std::unique_ptr<ASTNode> Parser::parseExpression() {
+    auto left = parseComparison();
+    while (current().text == "&&") {
+        auto expression = makeNode(NodeType::BinaryExpression, tokens_[position_++]);
+        expression->children.push_back(std::move(left));
+        expression->children.push_back(parseComparison());
+        left = std::move(expression);
+    }
+    return left;
+}
+
+std::unique_ptr<ASTNode> Parser::parseComparison() {
+    auto left = parseSum();
+    std::unique_ptr<ASTNode> chain;
+    while (current().type == Operator && (current().text == "==" || current().text == "!=" ||
+           current().text == "<" || current().text == ">" || current().text == "<=" || current().text == ">=")) {
+        Token op = tokens_[position_++];
+        if (!chain) {
+            chain = makeNode(NodeType::ChainedComparison, op);
+            chain->children.push_back(std::move(left));
+        }
+        chain->operators.push_back(std::move(op));
+        chain->children.push_back(parseSum());
+    }
+    if (chain) {
+        return chain;
+    }
+    return left;
+}
+
+std::unique_ptr<ASTNode> Parser::parseSum() {
+    auto left = parseTerm();
+    while (current().type == Operator && (current().text == "+" || current().text == "-")) {
+        Token op = tokens_[position_++];
+        auto expression = makeNode(NodeType::BinaryExpression, op);
+        expression->children.push_back(std::move(left));
+        expression->children.push_back(parseTerm());
+        left = std::move(expression);
+    }
+    return left;
+}
+
+std::unique_ptr<ASTNode> Parser::parseTerm() {
+    auto left = parseUnary();
+    while (current().type == Operator && (current().text == "*" || current().text == "/" || current().text == "%")) {
+        Token op = tokens_[position_++];
+        auto expression = makeNode(NodeType::BinaryExpression, op);
+        expression->children.push_back(std::move(left));
+        expression->children.push_back(parseUnary());
+        left = std::move(expression);
+    }
+    return left;
+}
+
+std::unique_ptr<ASTNode> Parser::parseUnary() {
+    if (current().type == Operator && current().text == "-") {
+        auto node = makeNode(NodeType::UnaryExpression, tokens_[position_++]);
+        node->children.push_back(parseUnary());
+        return node;
+    }
+    auto left = parseIndexes(parsePrimary());
+    if (current().text == "`") {
+        auto node = makeNode(NodeType::BinaryExpression, tokens_[position_++]);
+        node->children.push_back(std::move(left));
+        node->children.push_back(parseUnary());
+        return node;
+    }
+    return left;
+}
+
+std::unique_ptr<ASTNode> Parser::parsePrimary() {
+    if (current().text == "true" || current().text == "false") {
+        return makeNode(NodeType::BooleanLiteral, tokens_[position_++]);
+    }
+    if (TypeHandler::find(current().text) || current().text == "unsigned") {
+        auto type = parseType();
+        Token name = consume(Identifier, "", "Expected function name");
+        return parseFunction(std::move(type), name, NodeType::FunctionExpression);
+    }
+    if (current().type == Keyword && current().text == "if") {
+        return parseIf(true);
+    }
+    if (current().type == Integer) {
+        return makeNode(NodeType::IntegerLiteral, tokens_[position_++]);
+    }
+    if (current().type == Floating) {
+        return makeNode(NodeType::FloatingLiteral, tokens_[position_++]);
+    }
+    if (current().type == Character) {
+        return makeNode(NodeType::CharacterLiteral, tokens_[position_++]);
+    }
+    if (current().type == Identifier) {
+        return parseCall(makeNode(NodeType::Identifier, tokens_[position_++]));
+    }
+    if (current().type == Punctuation && current().text == "(") {
+        ++position_;
+        auto expression = parseExpression();
+        consume(Punctuation, ")", "Expected ')'");
+        return expression;
+    }
+    error("Expected operand");
+}
+
+} // namespace c4r
