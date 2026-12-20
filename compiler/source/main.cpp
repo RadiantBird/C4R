@@ -67,8 +67,8 @@ public:
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
         };
         const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-        constexpr std::array<std::string_view, 9> keywords = {
-            "int", "mut", "const", "static", "auto", "var", "let", "function", "return"
+        constexpr std::array<std::string_view, 11> keywords = {
+            "int", "mut", "const", "static", "auto", "var", "let", "function", "return", "if", "else"
         };
         while (pos < source_.size()) {
             char c = source_[pos];
@@ -101,9 +101,14 @@ public:
                 do { advance(); } while (pos < source_.size() && is_digit(source_[pos]));
                 type = Integer;
             }
-            else if (std::string_view("=+-*/").find(c) != std::string_view::npos) {
+            else if (std::string_view("=+-*/!<>").find(c) != std::string_view::npos) {
                 advance();
-                if (c == '=' && pos < source_.size() && source_[pos] == '=') advance();
+                if ((c == '=' || c == '!' || c == '<' || c == '>') && pos < source_.size() && source_[pos] == '=') {
+                    advance();
+                }
+                else if (c == '!') {
+                    throw std::runtime_error("Unexpected '!' at " + std::to_string(start_line) + ":" + std::to_string(start_column));
+                }
                 type = Operator;
             }
             else if (std::string_view("(){},;").find(c) != std::string_view::npos) {
@@ -126,6 +131,12 @@ private:
 enum class NodeType {
     Program,
     VariableDeclaration,
+    Block,
+    IfStatement,
+    IfExpression,
+    Return,
+    UnaryExpression,
+    ChainedComparison,
     BinaryExpression,
     IntegerLiteral,
     Identifier
@@ -135,6 +146,7 @@ struct ASTNode {
     NodeType type;
     Token token;
     std::vector<std::unique_ptr<ASTNode>> children;
+    std::vector<Token> operators;
 };
 
 class Parser {
@@ -148,7 +160,7 @@ public:
     std::unique_ptr<ASTNode> parse() {
         auto program = makeNode(NodeType::Program, current());
         while (current().type != EndOfFile) {
-            program->children.push_back(parseDeclaration());
+            program->children.push_back(parseStatement());
         }
         return program;
     }
@@ -160,7 +172,7 @@ private:
     const Token& current() const { return tokens_[position_]; }
 
     static std::unique_ptr<ASTNode> makeNode(NodeType type, const Token& token) {
-        return std::make_unique<ASTNode>(type, token, std::vector<std::unique_ptr<ASTNode>>{});
+        return std::make_unique<ASTNode>(type, token, std::vector<std::unique_ptr<ASTNode>>{}, std::vector<Token>{});
     }
 
     [[noreturn]] void error(const std::string& message) const {
@@ -174,6 +186,59 @@ private:
         return tokens_[position_++];
     }
 
+    std::unique_ptr<ASTNode> parseStatement() {
+        if (current().type == Keyword && current().text == "if") {
+            return parseIf(false);
+        }
+        if (current().type == Keyword && current().text == "return") {
+            auto node = makeNode(NodeType::Return, tokens_[position_++]);
+            node->children.push_back(parseExpression());
+            consume(Punctuation, ";", "Expected ';'");
+            return node;
+        }
+        if (current().type == Punctuation && current().text == "{") {
+            return parseBlock();
+        }
+        return parseDeclaration();
+    }
+
+    std::unique_ptr<ASTNode> parseBlock() {
+        auto node = makeNode(NodeType::Block, consume(Punctuation, "{", "Expected '{'"));
+        while (current().type != EndOfFile && current().text != "}") {
+            node->children.push_back(parseStatement());
+        }
+        consume(Punctuation, "}", "Expected '}'");
+        return node;
+    }
+
+    std::unique_ptr<ASTNode> parseIf(bool expression) {
+        Token token = consume(Keyword, "if", "Expected 'if'");
+        NodeType type = NodeType::IfStatement;
+        if (expression) {
+            type = NodeType::IfExpression;
+        }
+        auto node = makeNode(type, token);
+        consume(Punctuation, "(", "Expected '('");
+        node->children.push_back(parseExpression());
+        consume(Punctuation, ")", "Expected ')'");
+        node->children.push_back(parseBlock());
+        if (current().type == Keyword && current().text == "else") {
+            ++position_;
+            if (current().type == Keyword && current().text == "if") {
+                auto block = makeNode(NodeType::Block, current());
+                block->children.push_back(parseIf(false));
+                node->children.push_back(std::move(block));
+            }
+            else {
+                node->children.push_back(parseBlock());
+            }
+        }
+        else if (expression) {
+            error("If expression requires else");
+        }
+        return node;
+    }
+
     std::unique_ptr<ASTNode> parseDeclaration() {
         consume(Keyword, "int", "Expected 'int'");
         Token name = consume(Identifier, "", "Expected identifier");
@@ -185,6 +250,25 @@ private:
     }
 
     std::unique_ptr<ASTNode> parseExpression() {
+        auto left = parseSum();
+        std::unique_ptr<ASTNode> chain;
+        while (current().type == Operator && (current().text == "==" || current().text == "!=" ||
+               current().text == "<" || current().text == ">" || current().text == "<=" || current().text == ">=")) {
+            Token op = tokens_[position_++];
+            if (!chain) {
+                chain = makeNode(NodeType::ChainedComparison, op);
+                chain->children.push_back(std::move(left));
+            }
+            chain->operators.push_back(std::move(op));
+            chain->children.push_back(parseSum());
+        }
+        if (chain) {
+            return chain;
+        }
+        return left;
+    }
+
+    std::unique_ptr<ASTNode> parseSum() {
         auto left = parseTerm();
         while (current().type == Operator && (current().text == "+" || current().text == "-")) {
             Token op = tokens_[position_++];
@@ -197,18 +281,30 @@ private:
     }
 
     std::unique_ptr<ASTNode> parseTerm() {
-        auto left = parsePrimary();
+        auto left = parseUnary();
         while (current().type == Operator && (current().text == "*" || current().text == "/")) {
             Token op = tokens_[position_++];
             auto expression = makeNode(NodeType::BinaryExpression, op);
             expression->children.push_back(std::move(left));
-            expression->children.push_back(parsePrimary());
+            expression->children.push_back(parseUnary());
             left = std::move(expression);
         }
         return left;
     }
 
+    std::unique_ptr<ASTNode> parseUnary() {
+        if (current().type == Operator && current().text == "-") {
+            auto node = makeNode(NodeType::UnaryExpression, tokens_[position_++]);
+            node->children.push_back(parseUnary());
+            return node;
+        }
+        return parsePrimary();
+    }
+
     std::unique_ptr<ASTNode> parsePrimary() {
+        if (current().type == Keyword && current().text == "if") {
+            return parseIf(true);
+        }
         if (current().type == Integer) {
             return makeNode(NodeType::IntegerLiteral, tokens_[position_++]);
         }
@@ -233,71 +329,263 @@ public:
         }
         output_.str("");
         output_.clear();
-        variables_.clear();
+        scopes_.clear();
+        values_.clear();
         nextRegister_ = 0;
+        nextBlock_ = 0;
+        terminated_ = false;
+        currentBlock_ = "entry";
+        scopes_.emplace_back();
+        values_.push_back({"", ValueType::Int, {}});
         output_ << "define i32 @main() {\nentry:\n";
-        for (const auto& declaration : program.children) {
-            emitDeclaration(*declaration);
+        emitStatements(program);
+        if (!terminated_) {
+            output_ << "    ret i32 0\n";
         }
-        output_ << "    ret i32 0\n}\n";
+        output_ << "}\n";
         return output_.str();
     }
 
 private:
+    enum class ValueType { Int, Bool };
+    struct Value {
+        ValueType type;
+        std::string operand;
+    };
+    struct ValueScope {
+        std::string target;
+        std::optional<ValueType> type;
+        std::vector<std::pair<std::string, std::string>> incoming;
+    };
     std::ostringstream output_;
-    std::unordered_map<std::string, std::string> variables_;
+    std::vector<std::unordered_map<std::string, Value>> scopes_;
+    std::vector<ValueScope> values_;
     std::size_t nextRegister_ = 0;
+    std::size_t nextBlock_ = 0;
+    std::string currentBlock_;
+    bool terminated_ = false;
 
     static std::runtime_error error(const Token& token, const std::string& message) {
         return std::runtime_error(message + " at " + std::to_string(token.line) + ":" + std::to_string(token.column));
     }
-
-    void emitDeclaration(const ASTNode& node) {
-        if (node.type != NodeType::VariableDeclaration || node.children.size() != 1) {
-            throw error(node.token, "Invalid declaration");
-        }
-        if (variables_.contains(node.token.text)) {
-            throw error(node.token, "Duplicate declaration '" + node.token.text + "'");
-        }
-        std::string value = emitExpression(*node.children[0]);
-        variables_.emplace(node.token.text, std::move(value));
+    std::string registerName() { return "%v" + std::to_string(nextRegister_++); }
+    std::string blockName() { return "block" + std::to_string(nextBlock_++); }
+    void startBlock(const std::string& name) {
+        currentBlock_ = name;
+        terminated_ = false;
+        output_ << name << ":\n";
     }
-
-    std::string emitExpression(const ASTNode& node) {
-        if (node.type == NodeType::IntegerLiteral) {
-            return node.token.text;
-        }
-        if (node.type == NodeType::Identifier) {
-            auto found = variables_.find(node.token.text);
-            if (found == variables_.end()) {
-                throw error(node.token, "Undeclared identifier '" + node.token.text + "'");
+    void branch(const std::string& destination) {
+        output_ << "    br label %" << destination << "\n";
+        terminated_ = true;
+    }
+    void emitStatements(const ASTNode& node) {
+        for (const auto& child : node.children) {
+            if (terminated_) {
+                break;
             }
-            return found->second;
+            emitStatement(*child);
         }
-        if (node.type != NodeType::BinaryExpression || node.children.size() != 2) {
-            throw error(node.token, "Invalid expression");
+    }
+    void emitBlock(const ASTNode& node) {
+        scopes_.emplace_back();
+        emitStatements(node);
+        scopes_.pop_back();
+    }
+    void emitStatement(const ASTNode& node) {
+        if (node.type == NodeType::Block) {
+            emitBlock(node);
         }
-        std::string instruction;
-        if (node.token.text == "+") {
-            instruction = "add";
+        else if (node.type == NodeType::VariableDeclaration) {
+            if (scopes_.back().contains(node.token.text)) {
+                throw error(node.token, "Duplicate declaration '" + node.token.text + "'");
+            }
+            Value value = emitExpression(*node.children[0]);
+            if (value.type != ValueType::Int) {
+                throw error(node.token, "Expected int initializer");
+            }
+            scopes_.back().emplace(node.token.text, std::move(value));
         }
-        else if (node.token.text == "-") {
-            instruction = "sub";
+        else if (node.type == NodeType::Return) {
+            Value value = emitExpression(*node.children[0]);
+            auto& scope = values_.back();
+            if (scope.type && *scope.type != value.type) {
+                throw error(node.token, "Return type mismatch");
+            }
+            scope.type = value.type;
+            if (scope.target.empty()) {
+                output_ << "    ret i32 " << value.operand << "\n";
+                terminated_ = true;
+            }
+            else {
+                scope.incoming.emplace_back(value.operand, currentBlock_);
+                branch(scope.target);
+            }
         }
-        else if (node.token.text == "*") {
-            instruction = "mul";
-        }
-        else if (node.token.text == "/") {
-            instruction = "sdiv";
+        else if (node.type == NodeType::IfStatement) {
+            emitIf(node, false);
         }
         else {
-            throw error(node.token, "Invalid binary operator");
+            throw error(node.token, "Invalid statement");
         }
-        std::string left = emitExpression(*node.children[0]);
-        std::string right = emitExpression(*node.children[1]);
-        std::string result = "%v" + std::to_string(nextRegister_++);
-        output_ << "    " << result << " = " << instruction << " i32 " << left << ", " << right << "\n";
-        return result;
+    }
+    Value emitIf(const ASTNode& node, bool expression) {
+        Value condition = emitExpression(*node.children[0]);
+        if (condition.type != ValueType::Bool) {
+            throw error(node.token, "If condition must be bool");
+        }
+        std::string yes = blockName();
+        std::string no = blockName();
+        std::string merge = blockName();
+        output_ << "    br i1 " << condition.operand << ", label %" << yes << ", label %" << no << "\n";
+        if (expression) {
+            values_.push_back({merge, std::nullopt, {}});
+        }
+        startBlock(yes);
+        emitBlock(*node.children[1]);
+        bool yesFalls = !terminated_;
+        if (yesFalls) {
+            if (expression) {
+                throw error(node.token, "If expression has a path without a value");
+            }
+            branch(merge);
+        }
+        startBlock(no);
+        if (node.children.size() == 3) {
+            emitBlock(*node.children[2]);
+        }
+        bool noFalls = !terminated_;
+        if (noFalls) {
+            if (expression) {
+                throw error(node.token, "If expression has a path without a value");
+            }
+            branch(merge);
+        }
+        if (expression) {
+            ValueScope scope = std::move(values_.back());
+            values_.pop_back();
+            if (!scope.type || scope.incoming.empty()) {
+                throw error(node.token, "If expression has no return value");
+            }
+            startBlock(merge);
+            std::string result = registerName();
+            output_ << "    " << result << " = phi ";
+            if (*scope.type == ValueType::Int) {
+                output_ << "i32 ";
+            }
+            else {
+                output_ << "i1 ";
+            }
+            for (std::size_t i = 0; i < scope.incoming.size(); ++i) {
+                if (i != 0) {
+                    output_ << ", ";
+                }
+                output_ << "[ " << scope.incoming[i].first << ", %" << scope.incoming[i].second << " ]";
+            }
+            output_ << "\n";
+            return {*scope.type, result};
+        }
+        if (yesFalls || noFalls) {
+            startBlock(merge);
+        }
+        else {
+            terminated_ = true;
+        }
+        return {ValueType::Int, "0"};
+    }
+    Value emitExpression(const ASTNode& node) {
+        if (node.type == NodeType::IntegerLiteral) {
+            return {ValueType::Int, node.token.text};
+        }
+        if (node.type == NodeType::Identifier) {
+            for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+                auto found = it->find(node.token.text);
+                if (found != it->end()) {
+                    return found->second;
+                }
+            }
+            throw error(node.token, "Undeclared identifier '" + node.token.text + "'");
+        }
+        if (node.type == NodeType::IfExpression) {
+            return emitIf(node, true);
+        }
+        if (node.type == NodeType::ChainedComparison) {
+            Value left = emitExpression(*node.children[0]);
+            std::vector<std::string> falseBlocks;
+            std::string merge;
+            if (node.children.size() > 2) {
+                merge = blockName();
+            }
+            Value result{ValueType::Bool, ""};
+            for (std::size_t i = 1; i < node.children.size(); ++i) {
+                Value right = emitExpression(*node.children[i]);
+                result = emitBinary(node.operators[i - 1], left, right);
+                left = std::move(right);
+                if (i + 1 < node.children.size()) {
+                    std::string next = blockName();
+                    falseBlocks.push_back(currentBlock_);
+                    output_ << "    br i1 " << result.operand << ", label %" << next << ", label %" << merge << "\n";
+                    startBlock(next);
+                }
+            }
+            if (!falseBlocks.empty()) {
+                std::string lastBlock = currentBlock_;
+                branch(merge);
+                startBlock(merge);
+                std::string combined = registerName();
+                output_ << "    " << combined << " = phi i1 ";
+                for (const auto& block : falseBlocks) {
+                    output_ << "[ false, %" << block << " ], ";
+                }
+                output_ << "[ " << result.operand << ", %" << lastBlock << " ]\n";
+                result.operand = combined;
+            }
+            return result;
+        }
+        if (node.type == NodeType::UnaryExpression) {
+            Value operand = emitExpression(*node.children[0]);
+            if (operand.type != ValueType::Int) {
+                throw error(node.token, "Unary minus requires int");
+            }
+            std::string result = registerName();
+            output_ << "    " << result << " = sub i32 0, " << operand.operand << "\n";
+            return {ValueType::Int, result};
+        }
+        if (node.type != NodeType::BinaryExpression) {
+            throw error(node.token, "Invalid expression");
+        }
+        Value left = emitExpression(*node.children[0]);
+        Value right = emitExpression(*node.children[1]);
+        return emitBinary(node.token, left, right);
+    }
+    Value emitBinary(const Token& token, const Value& left, const Value& right) {
+        const std::string& op = token.text;
+        bool comparison = op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
+        if (left.type != right.type || (!comparison && left.type != ValueType::Int)) {
+            throw error(token, "Operand type mismatch");
+        }
+        if (comparison && left.type != ValueType::Int && op != "==" && op != "!=") {
+            throw error(token, "Ordered comparison requires int");
+        }
+        std::string instruction;
+        if (op == "+") { instruction = "add"; }
+        else if (op == "-") { instruction = "sub"; }
+        else if (op == "*") { instruction = "mul"; }
+        else if (op == "/") { instruction = "sdiv"; }
+        else if (op == "==") { instruction = "icmp eq"; }
+        else if (op == "!=") { instruction = "icmp ne"; }
+        else if (op == "<") { instruction = "icmp slt"; }
+        else if (op == ">") { instruction = "icmp sgt"; }
+        else if (op == "<=") { instruction = "icmp sle"; }
+        else if (op == ">=") { instruction = "icmp sge"; }
+        else { throw error(token, "Invalid binary operator"); }
+        std::string result = registerName();
+        output_ << "    " << result << " = " << instruction;
+        if (left.type == ValueType::Int) { output_ << " i32 "; }
+        else { output_ << " i1 "; }
+        output_ << left.operand << ", " << right.operand << "\n";
+        if (comparison) { return {ValueType::Bool, result}; }
+        return {ValueType::Int, result};
     }
 };
 

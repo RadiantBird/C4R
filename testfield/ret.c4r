@@ -1,4 +1,2 @@
-int main() {
-    int x = 1 + 2;
-    return x;
-}
+int x = 1 + 2;
+return x;
