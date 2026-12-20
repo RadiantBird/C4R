@@ -1,0 +1,9 @@
+T add<T>(T a, T b) {
+    return a + b;
+}
+
+int main() {
+    int x = add<int>(10, 20);
+    int y = add(5, 7);
+    return x + y;
+}

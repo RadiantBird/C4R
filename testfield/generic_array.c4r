@@ -1,0 +1,6 @@
+T first<T>(Array<T, 3> values) {
+    return values[0];
+}
+
+Array<int, 3> a = {42, 10, 20};
+return first(a);

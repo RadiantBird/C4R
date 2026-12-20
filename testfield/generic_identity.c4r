@@ -1,0 +1,8 @@
+T identity<T>(T value) {
+    return value;
+}
+
+if (identity(true)) {
+    return identity(42);
+}
+return 0;

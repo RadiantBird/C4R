@@ -70,12 +70,18 @@ public:
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
         };
         const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-        constexpr std::array<std::string_view, 14> keywords = {
-            "int", "void", "mut", "const", "static", "auto", "var", "let", "function", "return", "if", "else", "while", "capture"
+        constexpr std::array<std::string_view, 17> keywords = {
+            "bool", "true", "false", "int", "void", "mut", "const", "static",
+            "auto", "var", "let", "function", "return", "if", "else", "while",
+            "capture"
         };
+        const auto is_whitespace = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+        };
+
         while (pos < source_.size()) {
             char c = source_[pos];
-            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+            if (is_whitespace(c)) {
                 advance();
                 continue;
             }
@@ -103,6 +109,11 @@ public:
             else if (is_digit(c)) {
                 do { advance(); } while (pos < source_.size() && is_digit(source_[pos]));
                 type = Integer;
+            }
+            else if (source_.compare(pos, 2, "&&") == 0) {
+                advance();
+                advance();
+                type = Operator;
             }
             else if (std::string_view("=+-*/%!<>").find(c) != std::string_view::npos) {
                 advance();
@@ -152,6 +163,7 @@ enum class NodeType {
     ChainedComparison,
     BinaryExpression,
     IntegerLiteral,
+    BooleanLiteral,
     Identifier
 };
 
@@ -160,6 +172,8 @@ struct TypeInfo {
     std::size_t length = 0;
     bool isVoid = false;
     bool isFunction = false;
+    bool isBool = false;
+    std::string parameterName;
 };
 
 struct ASTNode {
@@ -169,6 +183,8 @@ struct ASTNode {
     std::vector<Token> operators;
     bool mutableVariable = false;
     std::shared_ptr<TypeInfo> declaredType;
+    std::vector<Token> typeParameters;
+    std::vector<std::shared_ptr<TypeInfo>> typeArguments;
 };
 
 class Parser {
@@ -182,19 +198,14 @@ public:
     std::unique_ptr<ASTNode> parse() {
         auto program = makeNode(NodeType::Program, current());
         while (current().type != EndOfFile) {
-            if ((current().type == Keyword && (current().text == "int" || current().text == "void" || current().text == "mut" || current().text == "function")) ||
-                (current().type == Identifier && current().text == "Array")) {
-                program->children.push_back(parseDeclaration());
-            }
-            else {
-                program->children.push_back(parseStatement());
-            }
+            program->children.push_back(parseStatement());
         }
         return program;
     }
 
 private:
     std::vector<Token> tokens_;
+    std::vector<std::string> typeNames_;
     std::size_t position_ = 0;
 
     const Token& current() const { return tokens_[position_]; }
@@ -249,7 +260,7 @@ private:
         if (current().type == Punctuation && current().text == "{") {
             return parseBlock();
         }
-        if (current().type == Identifier && current().text != "Array") {
+        if (current().type == Identifier && current().text != "Array" && tokens_[position_ + 1].type != Identifier) {
             std::size_t start = position_;
             Token name = tokens_[position_++];
             auto target = parseIndexes(parseCall(makeNode(NodeType::Identifier, name)));
@@ -335,7 +346,7 @@ private:
             type = parseType();
         }
         Token name = consume(Identifier, "", "Expected identifier");
-        if (current().type == Punctuation && current().text == "(") {
+        if (current().text == "(" || current().text == "<") {
             if (isMutable || type->isFunction) {
                 error("Function definitions cannot be mutable");
             }
@@ -361,6 +372,26 @@ private:
     std::unique_ptr<ASTNode> parseFunction(std::shared_ptr<TypeInfo> type, const Token& name, NodeType kind) {
         auto function = makeNode(kind, name);
         function->declaredType = std::move(type);
+        const auto scopeStart = typeNames_.size();
+        if (current().text == "<") {
+            if (kind == NodeType::FunctionExpression) {
+                error("Generic function expressions are not supported");
+            }
+            ++position_;
+            for (;;) {
+                Token parameter = consume(Identifier, "", "Expected type parameter");
+                if (parameter.text == "Array" || std::find(typeNames_.begin() + scopeStart, typeNames_.end(), parameter.text) != typeNames_.end()) {
+                    error("Invalid or duplicate type parameter '" + parameter.text + "'");
+                }
+                typeNames_.push_back(parameter.text);
+                function->typeParameters.push_back(std::move(parameter));
+                if (current().text != ",") {
+                    break;
+                }
+                ++position_;
+            }
+            consume(Operator, ">", "Expected '>'");
+        }
         consume(Punctuation, "(", "Expected '('");
         if (current().text != ")") {
             for (;;) {
@@ -383,6 +414,7 @@ private:
         }
         consume(Punctuation, ")", "Expected ')'");
         function->children.push_back(parseBlock());
+        typeNames_.resize(scopeStart);
         return function;
     }
 
@@ -393,9 +425,16 @@ private:
             type->isVoid = true;
             return type;
         }
-        if (current().type == Keyword && current().text == "int") {
+        if (current().text == "int" || current().text == "bool") {
+            auto type = std::make_shared<TypeInfo>();
+            type->isBool = current().text == "bool";
             ++position_;
-            return std::make_shared<TypeInfo>();
+            return type;
+        }
+        if (current().type == Identifier && current().text != "Array") {
+            auto type = std::make_shared<TypeInfo>();
+            type->parameterName = tokens_[position_++].text;
+            return type;
         }
         consume(Identifier, "Array", "Expected type");
         consume(Operator, "<", "Expected '<'");
@@ -446,8 +485,29 @@ private:
     }
 
     std::unique_ptr<ASTNode> parseCall(std::unique_ptr<ASTNode> base) {
+        std::vector<std::shared_ptr<TypeInfo>> types;
+        if (current().text == "<") {
+            const auto saved = position_++;
+            while (current().text == "int" || current().text == "bool" || current().text == "Array" ||
+                   std::find(typeNames_.begin(), typeNames_.end(), current().text) != typeNames_.end()) {
+                types.push_back(parseType());
+                if (current().text != ",") {
+                    break;
+                }
+                ++position_;
+                if (current().text == ">") {
+                    error("Expected type argument");
+                }
+            }
+            if (types.empty() || current().text != ">" || tokens_[position_ + 1].text != "(") {
+                position_ = saved;
+                return base;
+            }
+            ++position_;
+        }
         if (current().type == Punctuation && current().text == "(") {
             auto call = makeNode(NodeType::FunctionCall, base->token);
+            call->typeArguments = std::move(types);
             ++position_;
             if (current().text != ")") {
                 for (;;) {
@@ -465,6 +525,17 @@ private:
     }
 
     std::unique_ptr<ASTNode> parseExpression() {
+        auto left = parseComparison();
+        while (current().text == "&&") {
+            auto expression = makeNode(NodeType::BinaryExpression, tokens_[position_++]);
+            expression->children.push_back(std::move(left));
+            expression->children.push_back(parseComparison());
+            left = std::move(expression);
+        }
+        return left;
+    }
+
+    std::unique_ptr<ASTNode> parseComparison() {
         auto left = parseSum();
         std::unique_ptr<ASTNode> chain;
         while (current().type == Operator && (current().text == "==" || current().text == "!=" ||
@@ -517,7 +588,10 @@ private:
     }
 
     std::unique_ptr<ASTNode> parsePrimary() {
-        if (current().type == Keyword && (current().text == "int" || current().text == "void")) {
+        if (current().text == "true" || current().text == "false") {
+            return makeNode(NodeType::BooleanLiteral, tokens_[position_++]);
+        }
+        if (current().type == Keyword && (current().text == "int" || current().text == "bool" || current().text == "void")) {
             auto type = parseType();
             Token name = consume(Identifier, "", "Expected function name");
             return parseFunction(std::move(type), name, NodeType::FunctionExpression);
@@ -544,6 +618,8 @@ private:
 class Assembler {
 public:
     std::string assemble(const ASTNode& program) {
+        instances_.clear();
+        validateTypes(program, {});
         captureRequirements_.clear();
         variableMetadata_.clear();
         callSites_.clear();
@@ -565,6 +641,8 @@ private:
         scopes_.clear();
         localFunctions_.clear();
         pendingFunctions_.clear();
+        scheduled_.clear();
+        genericScopes_.clear();
         outerScopes_.clear();
         nextLocalFunction_ = 0;
         const ASTNode* mainFunction = nullptr;
@@ -575,17 +653,14 @@ private:
             if (!functions_.emplace(node->token.text, node.get()).second) {
                 throw error(node->token, "Duplicate function definition");
             }
-            if (node->declaredType->element) {
-                throw error(node->token, "Array function return types are not supported");
-            }
             if (node->token.text == "main") {
                 mainFunction = node.get();
-                if (node->declaredType->isVoid || node->children.size() != 1) {
+                if (!node->typeParameters.empty() || node->declaredType->isBool || node->declaredType->element || node->declaredType->isVoid || node->children.size() != 1) {
                     throw error(node->token, "Invalid main signature");
                 }
             }
             for (std::size_t i = 0; i + 1 < node->children.size(); ++i) {
-                if (node->children[i]->declaredType->isVoid || node->children[i]->declaredType->element) {
+                if (node->children[i]->declaredType->isVoid) {
                     throw error(node->children[i]->token, "Invalid parameter type");
                 }
             }
@@ -602,7 +677,7 @@ private:
             }
         }
         for (const auto& node : program.children) {
-            if (node->type == NodeType::FunctionDefinition) {
+            if (node->type == NodeType::FunctionDefinition && node->typeParameters.empty()) {
                 ir += emitFunction(*node, node->token.text == "main");
             }
         }
@@ -612,6 +687,9 @@ private:
         for (std::size_t i = 0; i < pendingFunctions_.size(); ++i) {
             PendingFunction pending = pendingFunctions_[i];
             outerScopes_ = std::move(pending.outerScopes);
+            if (pending.generic) {
+                outerScopes_ = genericScopes_[pending.generic];
+            }
             ir += emitFunction(*pending.function, false, pending.symbol);
         }
         if (needsTrap_) {
@@ -653,6 +731,7 @@ private:
         const ASTNode* function;
         std::string symbol;
         std::vector<LexicalScope> outerScopes;
+        const ASTNode* generic = nullptr;
     };
     std::ostringstream output_;
     std::ostringstream allocations_;
@@ -684,6 +763,131 @@ private:
     bool terminated_ = false;
     bool needsTrap_ = false;
     bool unreachableEvaluation_ = false;
+
+    using Type = std::shared_ptr<TypeInfo>;
+    using Substitutions = std::unordered_map<std::string, Type>;
+    struct Instance {
+        std::unique_ptr<ASTNode> body;
+        std::string symbol;
+    };
+    // Both capture analysis and emission use declaration addresses as identities.
+    std::unordered_map<const ASTNode*, std::unordered_map<std::string, Instance>> instances_;
+    std::unordered_set<const ASTNode*> scheduled_;
+    std::unordered_map<const ASTNode*, std::vector<LexicalScope>> genericScopes_;
+
+    static void validateType(Type type, const std::unordered_set<std::string>& names, const Token& token) {
+        while (type && type->element) {
+            type = type->element;
+        }
+        if (type && !type->parameterName.empty() && !names.contains(type->parameterName)) {
+            throw error(token, "Undefined type parameter '" + type->parameterName + "'");
+        }
+    }
+    static void validateTypes(const ASTNode& node, std::unordered_set<std::string> names) {
+        for (const auto& parameter : node.typeParameters) {
+            names.insert(parameter.text);
+        }
+        validateType(node.declaredType, names, node.token);
+        for (const auto& type : node.typeArguments) {
+            validateType(type, names, node.token);
+        }
+        for (const auto& child : node.children) {
+            validateTypes(*child, names);
+        }
+    }
+    static Type substitute(const Type& type, const Substitutions& bindings) {
+        if (!type) {
+            return {};
+        }
+        if (type->element) {
+            return std::make_shared<TypeInfo>(substitute(type->element, bindings), type->length);
+        }
+        auto found = bindings.find(type->parameterName);
+        if (found != bindings.end()) {
+            return found->second;
+        }
+        return type;
+    }
+    static std::unique_ptr<ASTNode> specialize(const ASTNode& node, const Substitutions& bindings) {
+        auto copy = std::make_unique<ASTNode>();
+        copy->type = node.type;
+        copy->token = node.token;
+        copy->operators = node.operators;
+        copy->mutableVariable = node.mutableVariable;
+        copy->declaredType = substitute(node.declaredType, bindings);
+        copy->typeParameters = node.typeParameters;
+        for (const auto& type : node.typeArguments) {
+            copy->typeArguments.push_back(substitute(type, bindings));
+        }
+        for (const auto& child : node.children) {
+            if (child->typeParameters.empty()) {
+                copy->children.push_back(specialize(*child, bindings));
+            }
+            else {
+                auto nested = bindings;
+                for (const auto& parameter : child->typeParameters) {
+                    nested.erase(parameter.text);
+                }
+                copy->children.push_back(specialize(*child, nested));
+            }
+        }
+        return copy;
+    }
+    void inferType(const TypeInfo& formal, const Type& actual, Substitutions& bindings, const Token& token) const {
+        if (!formal.parameterName.empty()) {
+            auto [it, inserted] = bindings.emplace(formal.parameterName, actual);
+            if (!inserted && llvmType(*it->second) != llvmType(*actual)) {
+                throw error(token, "Conflicting types for '" + formal.parameterName + "'");
+            }
+            return;
+        }
+        if (formal.element && actual->element && formal.length == actual->length) {
+            inferType(*formal.element, actual->element, bindings, token);
+        }
+        else if (llvmType(formal) != llvmType(*actual)) {
+            throw error(token, "Function argument type mismatch");
+        }
+    }
+    FunctionSymbol instantiate(const ASTNode& definition, const std::vector<Type>& types,
+                               const std::vector<Value>& arguments, const Token& token) {
+        const auto& parameters = definition.typeParameters;
+        if (!types.empty() && types.size() != parameters.size()) {
+            throw error(token, "Type argument count mismatch");
+        }
+        Substitutions bindings;
+        for (std::size_t i = 0; i < types.size(); ++i) {
+            bindings.emplace(parameters[i].text, types[i]);
+        }
+        for (std::size_t i = 0; i < arguments.size(); ++i) {
+            const auto& argument = arguments[i];
+            Type type = argument.arrayType;
+            if (argument.type == ValueType::Int || argument.type == ValueType::Bool) {
+                type = std::make_shared<TypeInfo>();
+                type->isBool = argument.type == ValueType::Bool;
+            }
+            if (!type) {
+                throw error(token, "Cannot infer type from argument");
+            }
+            inferType(*definition.children[i]->declaredType, type, bindings, token);
+        }
+        std::string key;
+        for (const auto& parameter : parameters) {
+            if (!bindings.contains(parameter.text)) {
+                throw error(token, "Cannot infer type parameter '" + parameter.text + "'");
+            }
+            key += llvmType(*bindings.at(parameter.text)) + ";";
+        }
+        auto& instance = instances_[&definition][key];
+        if (!instance.body) {
+            instance.body = specialize(definition, bindings);
+            instance.body->typeParameters.clear();
+            instance.symbol = "c4r.generic." + definition.token.text + "." + std::to_string(scheduled_.size());
+        }
+        if (scheduled_.insert(instance.body.get()).second) {
+            pendingFunctions_.push_back({instance.body.get(), instance.symbol, {}, &definition});
+        }
+        return {instance.body.get(), instance.symbol};
+    }
 
     void propagateCaptures() {
         bool changed = true;
@@ -741,8 +945,8 @@ private:
         scopes_.emplace_back();
         localFunctions_.emplace_back();
         ValueType returnType = ValueType::Int;
-        if (!entryPoint && function.declaredType->isVoid) {
-            returnType = ValueType::Void;
+        if (!entryPoint) {
+            returnType = valueType(*function.declaredType);
         }
         values_.push_back({"", returnType, {}});
         std::string name = "main";
@@ -772,13 +976,19 @@ private:
                     parameters += ", ";
                 }
                 std::string argument = "%arg" + std::to_string(i);
-                parameters += "i32 " + argument;
-                Value value{ValueType::Int, argument};
-                bool stored = parameter.mutableVariable || requiresAddress(&parameter);
+                const auto& type = parameter.declaredType;
+                std::string irType = llvmType(*type);
+                parameters += irType + " " + argument;
+                Value value{valueType(*type), argument};
+                if (type->element) {
+                    value.arrayType = type;
+                    value.writable = parameter.mutableVariable;
+                }
+                bool stored = type->element || parameter.mutableVariable || requiresAddress(&parameter);
                 if (stored) {
                     std::string storage = registerName();
-                    allocations_ << "    " << storage << " = alloca i32\n";
-                    output_ << "    store i32 " << argument << ", ptr " << storage << "\n";
+                    allocations_ << "    " << storage << " = alloca " << irType << "\n";
+                    output_ << "    store " << irType << " " << argument << ", ptr " << storage << "\n";
                     value.operand = std::move(storage);
                 }
                 Variable variable{std::move(value), parameter.mutableVariable, stored, &parameter, &function};
@@ -808,8 +1018,8 @@ private:
             }
         }
         std::string resultType = "i32";
-        if (returnType == ValueType::Void) {
-            resultType = "void";
+        if (!entryPoint) {
+            resultType = llvmType(*function.declaredType);
         }
         std::string linkage;
         if (!localSymbol.empty()) {
@@ -820,7 +1030,7 @@ private:
     }
 
     void validateGlobalConstant(const ASTNode& node) const {
-        if (node.type != NodeType::IntegerLiteral && node.type != NodeType::UnaryExpression &&
+        if (node.type != NodeType::BooleanLiteral && node.type != NodeType::IntegerLiteral && node.type != NodeType::UnaryExpression &&
             node.type != NodeType::BinaryExpression && node.type != NodeType::ChainedComparison) {
             throw error(node.token, "Global initializer must be a constant expression");
         }
@@ -845,8 +1055,8 @@ private:
         }
         validateGlobalConstant(node);
         Value value = emitExpression(node);
-        if (value.type != ValueType::Int || !value.constant) {
-            throw error(node.token, "Global initializer must be a constant int expression");
+        if (value.type != valueType(type) || !value.constant) {
+            throw error(node.token, "Global initializer must be a constant expression");
         }
         return std::to_string(*value.constant);
     }
@@ -871,7 +1081,7 @@ private:
             return name + " = " + kind + "ptr " + initializer + "\n";
         }
         std::string initializer = globalInitializer(*node.children[0], *node.declaredType);
-        Value value{ValueType::Int, name};
+        Value value{valueType(*node.declaredType), name};
         if (node.declaredType->element) {
             value = {ValueType::Array, name, std::nullopt, node.declaredType, node.mutableVariable};
         }
@@ -961,10 +1171,15 @@ private:
         }
         throw error(token, "Captured variable is not available at the call");
     }
-    Value emitCall(const Token& token, const std::vector<std::unique_ptr<ASTNode>>& arguments) {
+    Value emitCall(const ASTNode& call) {
+        const auto& token = call.token;
+        const auto& arguments = call.children;
         Binding binding = resolveName(token.text);
         if (binding.kind == BindingKind::OuterVariable) {
             captureError(token);
+        }
+        if (!call.typeArguments.empty() && (binding.kind != BindingKind::Function || binding.function.function->typeParameters.empty())) {
+            throw error(token, "Type arguments require a generic function");
         }
         if (binding.kind == BindingKind::Variable) {
             Value function = readVariable(*binding.variable);
@@ -976,13 +1191,29 @@ private:
         if (binding.kind != BindingKind::Function) {
             throw error(token, "Undefined function '" + token.text + "'");
         }
-        return emitFunctionCall(*binding.function.function, "@" + binding.function.symbol, token, arguments, true);
+        return emitFunctionCall(*binding.function.function, "@" + binding.function.symbol, token, arguments, true, call.typeArguments);
     }
-    Value emitFunctionCall(const ASTNode& function, const std::string& callee, const Token& token,
-                           const std::vector<std::unique_ptr<ASTNode>>& arguments, bool direct) {
-        if (arguments.size() + 1 != function.children.size()) {
+    Value emitFunctionCall(const ASTNode& definition, std::string callee, const Token& token,
+                           const std::vector<std::unique_ptr<ASTNode>>& arguments, bool direct,
+                           const std::vector<std::shared_ptr<TypeInfo>>& types = {}) {
+        if (arguments.size() + 1 != definition.children.size()) {
             throw error(token, "Function argument count mismatch");
         }
+        std::vector<Value> actual;
+        for (const auto& argument : arguments) {
+            Value value = emitExpression(*argument);
+            if (value.type == ValueType::Array) {
+                value.operand = loadAggregate(value);
+            }
+            actual.push_back(std::move(value));
+        }
+        const ASTNode* target = &definition;
+        if (!definition.typeParameters.empty()) {
+            auto instance = instantiate(definition, types, actual, token);
+            target = instance.function;
+            callee = "@" + instance.symbol;
+        }
+        const ASTNode& function = *target;
         std::string parameters;
         if (analysisPass_ && direct) {
             CallSite call{currentFunction_, &function, token, {}};
@@ -1004,22 +1235,30 @@ private:
             }
         }
         for (std::size_t i = 0; i < arguments.size(); ++i) {
-            Value value = emitExpression(*arguments[i]);
-            if (value.type != ValueType::Int) {
+            const Value& value = actual[i];
+            const auto& expected = *function.children[i]->declaredType;
+            if (value.type != valueType(expected) || (expected.element && llvmType(expected) != llvmType(*value.arrayType))) {
                 throw error(arguments[i]->token, "Function argument type mismatch");
             }
             if (!parameters.empty()) {
                 parameters += ", ";
             }
-            parameters += "i32 " + value.operand;
+            parameters += llvmType(expected) + " " + value.operand;
         }
         if (function.declaredType->isVoid) {
             output_ << "    call void " << callee << "(" << parameters << ")\n";
             return {ValueType::Void, ""};
         }
         std::string result = registerName();
-        output_ << "    " << result << " = call i32 " << callee << "(" << parameters << ")\n";
-        return {ValueType::Int, result};
+        const auto& type = function.declaredType;
+        output_ << "    " << result << " = call " << llvmType(*type) << " " << callee << "(" << parameters << ")\n";
+        if (type->element) {
+            std::string address = registerName();
+            allocations_ << "    " << address << " = alloca " << llvmType(*type) << "\n";
+            output_ << "    store " << llvmType(*type) << " " << result << ", ptr " << address << "\n";
+            return {ValueType::Array, address, std::nullopt, type};
+        }
+        return {valueType(*type), result};
     }
     Value readVariable(const Variable& variable) {
         if (variable.value.type == ValueType::Array) {
@@ -1035,12 +1274,38 @@ private:
             value.operand = std::move(result);
             return value;
         }
-        output_ << "    " << result << " = load i32, ptr " << variable.value.operand << "\n";
-        return {ValueType::Int, result, variable.value.constant};
+        output_ << "    " << result << " = load " << scalarType(variable.value.type) << ", ptr " << variable.value.operand << "\n";
+        return {variable.value.type, result, variable.value.constant};
+    }
+    std::string loadAggregate(const Value& array) {
+        auto result = registerName();
+        output_ << "    " << result << " = load " << llvmType(*array.arrayType) << ", ptr " << array.operand << "\n";
+        return result;
+    }
+    static ValueType valueType(const TypeInfo& type) {
+        if (type.element) {
+            return ValueType::Array;
+        }
+        if (type.isVoid) {
+            return ValueType::Void;
+        }
+        if (type.isBool) {
+            return ValueType::Bool;
+        }
+        return ValueType::Int;
+    }
+    static std::string scalarType(ValueType type) {
+        if (type == ValueType::Bool) {
+            return "i1";
+        }
+        if (type == ValueType::Void) {
+            return "void";
+        }
+        return "i32";
     }
     std::string llvmType(const TypeInfo& type) const {
         if (!type.element) {
-            return "i32";
+            return scalarType(valueType(type));
         }
         return "[" + std::to_string(type.length) + " x " + llvmType(*type.element) + "]";
     }
@@ -1082,7 +1347,16 @@ private:
         return {base.arrayType->element, address, base.writable};
     }
     void initializeArray(const ASTNode& initializer, const TypeInfo& type, const std::string& address) {
-        if (initializer.type != NodeType::ArrayInitializer || initializer.children.size() != type.length) {
+        if (initializer.type != NodeType::ArrayInitializer) {
+            Value source = emitExpression(initializer);
+            if (source.type != ValueType::Array || llvmType(*source.arrayType) != llvmType(type)) {
+                throw error(initializer.token, "Array initializer type mismatch");
+            }
+            auto copy = loadAggregate(source);
+            output_ << "    store " << llvmType(type) << " " << copy << ", ptr " << address << "\n";
+            return;
+        }
+        if (initializer.children.size() != type.length) {
             throw error(initializer.token, "Array initializer element count mismatch");
         }
         for (std::size_t i = 0; i < type.length; ++i) {
@@ -1098,10 +1372,10 @@ private:
                     throw error(element.token, "Array initializer element type mismatch");
                 }
                 Value value = emitExpression(element);
-                if (value.type != ValueType::Int) {
+                if (value.type != valueType(*type.element)) {
                     throw error(element.token, "Array initializer element type mismatch");
                 }
-                output_ << "    store i32 " << value.operand << ", ptr " << elementAddress << "\n";
+                output_ << "    store " << llvmType(*type.element) << " " << value.operand << ", ptr " << elementAddress << "\n";
             }
         }
     }
@@ -1122,7 +1396,7 @@ private:
             throw error(node.token, "Array function return types are not supported");
         }
         for (std::size_t i = 0; i + 1 < node.children.size(); ++i) {
-            if (node.children[i]->declaredType->isVoid || node.children[i]->declaredType->element) {
+            if (node.children[i]->declaredType->isVoid) {
                 throw error(node.children[i]->token, "Invalid parameter type");
             }
         }
@@ -1135,13 +1409,13 @@ private:
         return symbol;
     }
     bool sameSignature(const ASTNode& left, const ASTNode& right) const {
-        if (left.declaredType->isVoid != right.declaredType->isVoid || left.children.size() != right.children.size()) {
+        if (llvmType(*left.declaredType) != llvmType(*right.declaredType) || left.children.size() != right.children.size()) {
             return false;
         }
         for (std::size_t i = 0; i + 1 < left.children.size(); ++i) {
             const auto& a = *left.children[i]->declaredType;
             const auto& b = *right.children[i]->declaredType;
-            if (a.isVoid != b.isVoid || a.isFunction != b.isFunction || a.element || b.element) {
+            if (llvmType(a) != llvmType(b)) {
                 return false;
             }
         }
@@ -1172,6 +1446,9 @@ private:
         else {
             throw error(node.token, "Expected function value");
         }
+        if (!symbol.function->typeParameters.empty()) {
+            throw error(node.token, "Cannot store a generic function");
+        }
         if (!analysisPass_ && !captureRequirements_[symbol.function].empty()) {
             throw error(node.token, "Cannot store a function requiring captures");
         }
@@ -1185,12 +1462,9 @@ private:
             if (scopes_.back().contains(child->token.text) || localFunctions_.back().contains(child->token.text)) {
                 throw error(child->token, "Duplicate declaration");
             }
-            if (child->declaredType->element) {
-                throw error(child->token, "Array function return types are not supported");
-            }
             for (std::size_t i = 0; i + 1 < child->children.size(); ++i) {
                 const auto& parameter = *child->children[i];
-                if (parameter.declaredType->isVoid || parameter.declaredType->element) {
+                if (parameter.declaredType->isVoid) {
                     throw error(parameter.token, "Invalid parameter type");
                 }
             }
@@ -1200,6 +1474,10 @@ private:
         for (const auto& child : node.children) {
             if (child->type == NodeType::FunctionDefinition) {
                 std::vector<LexicalScope> outer = snapshotScopes();
+                if (!child->typeParameters.empty()) {
+                    genericScopes_[child.get()] = std::move(outer);
+                    continue;
+                }
                 pendingFunctions_.push_back({child.get(), localFunctions_.back().at(child->token.text).symbol, std::move(outer)});
             }
             else if (!terminated_ || child->type == NodeType::CaptureDeclaration) {
@@ -1285,14 +1563,14 @@ private:
                 throw error(node.token, "Expected int initializer");
             }
             Value value = emitExpression(*node.children[0]);
-            if (value.type != ValueType::Int) {
-                throw error(node.token, "Expected int initializer");
+            if (value.type != valueType(*node.declaredType)) {
+                throw error(node.token, "Initializer type mismatch");
             }
             bool stored = node.mutableVariable || requiresAddress(&node);
             if (stored) {
                 std::string storage = registerName();
-                allocations_ << "    " << storage << " = alloca i32\n";
-                output_ << "    store i32 " << value.operand << ", ptr " << storage << "\n";
+                allocations_ << "    " << storage << " = alloca " << llvmType(*node.declaredType) << "\n";
+                output_ << "    store " << llvmType(*node.declaredType) << " " << value.operand << ", ptr " << storage << "\n";
                 value.operand = std::move(storage);
             }
             if (node.mutableVariable) {
@@ -1323,7 +1601,7 @@ private:
                     throw error(node.token, "Array assignment is not supported");
                 }
                 address = element.address;
-                variable = {{ValueType::Int, address}, true};
+                variable = {{valueType(*element.type), address}, true};
             }
             else if (variable.value.type == ValueType::Array) {
                 throw error(node.token, "Array assignment is not supported");
@@ -1352,7 +1630,7 @@ private:
             if (value.type != variable.value.type) {
                 throw error(node.token, "Assignment type mismatch");
             }
-            output_ << "    store i32 " << value.operand << ", ptr " << address << "\n";
+            output_ << "    store " << scalarType(value.type) << " " << value.operand << ", ptr " << address << "\n";
         }
         else if (node.type == NodeType::WhileStatement) {
             std::string conditionBlock = blockName();
@@ -1383,20 +1661,27 @@ private:
                     throw error(node.token, "Void function cannot be used as a value");
                 }
             }
-            if (value.type == ValueType::Array) {
-                throw error(node.token, "Cannot return an array");
-            }
+
             auto& scope = values_.back();
             if (scope.type && *scope.type != value.type) {
                 throw error(node.token, "Return type mismatch");
             }
             scope.type = value.type;
+            if (value.type == ValueType::Array) {
+                if (!scope.target.empty() || llvmType(*value.arrayType) != llvmType(*currentFunction_->declaredType)) {
+                    throw error(node.token, "Array return type mismatch");
+                }
+                auto result = loadAggregate(value);
+                output_ << "    ret " << llvmType(*value.arrayType) << " " << result << "\n";
+                terminated_ = true;
+                return;
+            }
             if (scope.target.empty()) {
                 if (value.type == ValueType::Void) {
                     output_ << "    ret void\n";
                 }
                 else {
-                    output_ << "    ret i32 " << value.operand << "\n";
+                    output_ << "    ret " << scalarType(value.type) << " " << value.operand << "\n";
                 }
                 terminated_ = true;
             }
@@ -1487,6 +1772,9 @@ private:
         return {ValueType::Int, "0"};
     }
     Value emitExpression(const ASTNode& node) {
+        if (node.type == NodeType::BooleanLiteral) {
+            return {ValueType::Bool, node.token.text, node.token.text == "true"};
+        }
         if (node.type == NodeType::FunctionExpression) {
             FunctionSymbol symbol = scheduleFunctionExpression(node);
             std::vector<std::unique_ptr<ASTNode>> arguments;
@@ -1514,12 +1802,12 @@ private:
                 return value;
             }
             if (binding.kind == BindingKind::Function) {
-                return emitCall(node.token, node.children);
+                return emitCall(node);
             }
             throw error(node.token, "Undeclared identifier '" + node.token.text + "'");
         }
         if (node.type == NodeType::FunctionCall) {
-            return emitCall(node.token, node.children);
+            return emitCall(node);
         }
         if (node.type == NodeType::Index) {
             ElementAddress element = emitIndexAddress(node);
@@ -1527,8 +1815,8 @@ private:
                 return {ValueType::Array, element.address, std::nullopt, element.type, element.writable};
             }
             std::string result = registerName();
-            output_ << "    " << result << " = load i32, ptr " << element.address << "\n";
-            return {ValueType::Int, result};
+            output_ << "    " << result << " = load " << llvmType(*element.type) << ", ptr " << element.address << "\n";
+            return {valueType(*element.type), result};
         }
         if (node.type == NodeType::IfExpression) {
             return emitIf(node, true);
@@ -1598,6 +1886,29 @@ private:
             throw error(node.token, "Invalid expression");
         }
         Value left = emitExpression(*node.children[0]);
+        if (node.token.text == "&&") {
+            if (left.type != ValueType::Bool) {
+                throw error(node.token, "Expected bool operand");
+            }
+            auto from = currentBlock_;
+            auto next = blockName();
+            auto merge = blockName();
+            output_ << "    br i1 " << left.operand << ", label %" << next << ", label %" << merge << "\n";
+            startBlock(next);
+            bool previous = unreachableEvaluation_;
+            unreachableEvaluation_ = previous || left.constant == 0;
+            Value right = emitExpression(*node.children[1]);
+            unreachableEvaluation_ = previous;
+            if (right.type != ValueType::Bool) {
+                throw error(node.token, "Expected bool operand");
+            }
+            auto last = currentBlock_;
+            branch(merge);
+            startBlock(merge);
+            auto result = registerName();
+            output_ << "    " << result << " = phi i1 [ false, %" << from << " ], [ " << right.operand << ", %" << last << " ]\n";
+            return {ValueType::Bool, result};
+        }
         Value right = emitExpression(*node.children[1]);
         return emitBinary(node.token, left, right);
     }

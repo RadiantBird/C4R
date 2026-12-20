@@ -1,0 +1,5 @@
+T first<T, U>(T a, U b) {
+    return a;
+}
+
+return first<int, bool>(42, true);
