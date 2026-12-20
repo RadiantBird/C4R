@@ -7,7 +7,7 @@ Windows x64 では、C++23 に対応した MSVC、Windows SDK、MSVC ランタ�
 ```powershell
 .\setup.ps1
 xmake
-xmake run c4r
+xmake run c4r input.c4r -o output.exe
 ```
 
-サンプル入力からカレントディレクトリに `output.ll` と `output.exe` が生成されます。出力先は `xmake run c4r "path\output.ll" "path\output.exe"` のように指定できます。コンパイラ本体は `build/windows/x64/<mode>/c4r.exe` の配置を基準にツールチェーンを探します。
+`-o` を省略すると、入力ファイルの拡張子を `.exe` に変更した場所に出力します。コンパイラ本体は `build/windows/x64/<mode>/c4r.exe` の配置を基準にツールチェーンを探します。
