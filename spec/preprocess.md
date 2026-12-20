@@ -24,4 +24,4 @@ if const (std::platform.value == std::platform::unknown) {
     #error "We ain't Java cannot run in this platform!\n";
 }
 ```
-(正確には、静的if文を使うので`#error`や`#warn`は静的関数に変換するようにするので、これもマクロ)
+(正確には、静的if文を使うので`#error`や`#warning`は静的関数に変換するようにするので、これもマクロ)
