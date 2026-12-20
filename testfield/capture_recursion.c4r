@@ -1,0 +1,13 @@
+int main() {
+    mut int count = 0;
+    void repeat(int n) {
+        capture count;
+        if (n == 0) {
+            return;
+        }
+        count += 1;
+        repeat(n - 1);
+    }
+    repeat(10);
+    return count;
+}

@@ -1,0 +1,11 @@
+int main() {
+    mut int count = 0;
+    void increment() {
+        capture count;
+        count += 1;
+    }
+    increment();
+    increment();
+    increment();
+    return count;
+}

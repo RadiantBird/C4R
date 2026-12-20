@@ -70,8 +70,8 @@ public:
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
         };
         const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-        constexpr std::array<std::string_view, 13> keywords = {
-            "int", "void", "mut", "const", "static", "auto", "var", "let", "function", "return", "if", "else", "while"
+        constexpr std::array<std::string_view, 14> keywords = {
+            "int", "void", "mut", "const", "static", "auto", "var", "let", "function", "return", "if", "else", "while", "capture"
         };
         while (pos < source_.size()) {
             char c = source_[pos];
@@ -136,6 +136,7 @@ enum class NodeType {
     FunctionDefinition,
     FunctionCall,
     Parameter,
+    CaptureDeclaration,
     ExpressionStatement,
     VariableDeclaration,
     Assignment,
@@ -215,6 +216,18 @@ private:
     }
 
     std::unique_ptr<ASTNode> parseStatement() {
+        if (current().type == Keyword && current().text == "capture") {
+            auto node = makeNode(NodeType::CaptureDeclaration, tokens_[position_++]);
+            for (;;) {
+                node->operators.push_back(consume(Identifier, "", "Expected capture name"));
+                if (current().text != ",") {
+                    break;
+                }
+                ++position_;
+            }
+            consume(Punctuation, ";", "Expected ';'");
+            return node;
+        }
         if (current().type == Keyword && current().text == "while") {
             auto node = makeNode(NodeType::WhileStatement, tokens_[position_++]);
             consume(Punctuation, "(", "Expected '('");
@@ -511,6 +524,18 @@ private:
 class Assembler {
 public:
     std::string assemble(const ASTNode& program) {
+        captureRequirements_.clear();
+        variableMetadata_.clear();
+        callSites_.clear();
+        analysisPass_ = true;
+        assemblePass(program);
+        propagateCaptures();
+        analysisPass_ = false;
+        return assemblePass(program);
+    }
+
+private:
+    std::string assemblePass(const ASTNode& program) {
         if (program.type != NodeType::Program) {
             throw std::invalid_argument("Expected program node");
         }
@@ -573,7 +598,6 @@ public:
         return ir;
     }
 
-private:
     enum class ValueType { Int, Bool, Array, Void };
     struct Value {
         ValueType type;
@@ -586,6 +610,8 @@ private:
         Value value;
         bool isMutable;
         bool stored = false;
+        const ASTNode* declaration = nullptr;
+        const ASTNode* owner = nullptr;
     };
     struct ValueScope {
         std::string target;
@@ -598,7 +624,7 @@ private:
     };
     struct LexicalScope {
         std::unordered_map<std::string, FunctionSymbol> functions;
-        std::unordered_set<std::string> variables;
+        std::unordered_map<std::string, Variable> variables;
     };
     struct PendingFunction {
         const ASTNode* function;
@@ -614,6 +640,20 @@ private:
     std::vector<std::unordered_map<std::string, FunctionSymbol>> localFunctions_;
     std::vector<LexicalScope> outerScopes_;
     std::vector<PendingFunction> pendingFunctions_;
+    struct CallSite {
+        const ASTNode* caller;
+        const ASTNode* callee;
+        Token token;
+        std::unordered_set<const ASTNode*> visible;
+    };
+    std::unordered_map<const ASTNode*, std::vector<const ASTNode*>> captureRequirements_;
+    std::unordered_map<const ASTNode*, Variable> variableMetadata_;
+    std::vector<CallSite> callSites_;
+    std::unordered_map<const ASTNode*, std::string> capturePointers_;
+    std::unordered_set<const ASTNode*> explicitCaptures_;
+    const ASTNode* currentFunction_ = nullptr;
+    bool currentFunctionIsLocal_ = false;
+    bool analysisPass_ = false;
     std::size_t nextLocalFunction_ = 0;
     std::size_t nextRegister_ = 0;
     std::size_t nextBlock_ = 0;
@@ -621,6 +661,42 @@ private:
     bool terminated_ = false;
     bool needsTrap_ = false;
     bool unreachableEvaluation_ = false;
+
+    void propagateCaptures() {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& call : callSites_) {
+                auto required = captureRequirements_[call.callee];
+                for (const ASTNode* declaration : required) {
+                    const Variable& variable = variableMetadata_.at(declaration);
+                    if (variable.owner == call.caller) {
+                        if (!call.visible.contains(declaration)) {
+                            throw error(call.token, "Captured variable is not in scope at the call");
+                        }
+                        continue;
+                    }
+                    auto& caller = captureRequirements_[call.caller];
+                    if (std::find(caller.begin(), caller.end(), declaration) == caller.end()) {
+                        caller.push_back(declaration);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    bool requiresAddress(const ASTNode* declaration) const {
+        if (analysisPass_) {
+            return true;
+        }
+        for (const auto& function : captureRequirements_) {
+            if (std::find(function.second.begin(), function.second.end(), declaration) != function.second.end()) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     std::string emitFunction(const ASTNode& function, bool entryPoint, const std::string& localSymbol = "") {
         output_.str("");
@@ -635,6 +711,10 @@ private:
         nextBlock_ = 0;
         terminated_ = false;
         currentBlock_ = "entry";
+        currentFunction_ = &function;
+        currentFunctionIsLocal_ = !localSymbol.empty();
+        capturePointers_.clear();
+        explicitCaptures_.clear();
         scopes_.emplace_back();
         localFunctions_.emplace_back();
         ValueType returnType = ValueType::Int;
@@ -644,6 +724,17 @@ private:
         values_.push_back({"", returnType, {}});
         std::string name = "main";
         std::string parameters;
+        if (!analysisPass_) {
+            const auto& captures = captureRequirements_[&function];
+            for (std::size_t i = 0; i < captures.size(); ++i) {
+                if (!parameters.empty()) {
+                    parameters += ", ";
+                }
+                std::string argument = "%capture" + std::to_string(i);
+                parameters += "ptr " + argument;
+                capturePointers_.emplace(captures[i], std::move(argument));
+            }
+        }
         if (function.type == NodeType::FunctionDefinition) {
             name = function.token.text;
             if (!localSymbol.empty()) {
@@ -654,25 +745,30 @@ private:
                 if (scopes_.back().contains(parameter.token.text)) {
                     throw error(parameter.token, "Duplicate parameter name");
                 }
-                if (i > 0) {
+                if (!parameters.empty()) {
                     parameters += ", ";
                 }
                 std::string argument = "%arg" + std::to_string(i);
                 parameters += "i32 " + argument;
                 Value value{ValueType::Int, argument};
-                if (parameter.mutableVariable) {
+                bool stored = parameter.mutableVariable || requiresAddress(&parameter);
+                if (stored) {
                     std::string storage = registerName();
                     allocations_ << "    " << storage << " = alloca i32\n";
                     output_ << "    store i32 " << argument << ", ptr " << storage << "\n";
                     value.operand = std::move(storage);
                 }
-                scopes_.back().emplace(parameter.token.text, Variable{std::move(value), parameter.mutableVariable});
+                Variable variable{std::move(value), parameter.mutableVariable, stored, &parameter, &function};
+                if (analysisPass_) {
+                    variableMetadata_.insert_or_assign(&parameter, variable);
+                }
+                scopes_.back().emplace(parameter.token.text, std::move(variable));
             }
             emitStatements(*function.children.back());
         }
         else {
             for (const auto& node : function.children) {
-                if (node->type != NodeType::FunctionDefinition && !terminated_) {
+                if (node->type != NodeType::FunctionDefinition && (!terminated_ || node->type == NodeType::CaptureDeclaration)) {
                     emitStatement(*node);
                 }
             }
@@ -782,8 +878,9 @@ private:
             }
         }
         for (auto it = outerScopes_.rbegin(); it != outerScopes_.rend(); ++it) {
-            if (it->variables.contains(name)) {
-                return {BindingKind::OuterVariable};
+            auto variable = it->variables.find(name);
+            if (variable != it->variables.end()) {
+                return {BindingKind::OuterVariable, &variable->second};
             }
             auto function = it->functions.find(name);
             if (function != it->functions.end()) {
@@ -813,6 +910,20 @@ private:
         }
         throw error(token, "Undeclared variable '" + token.text + "'");
     }
+    std::string captureAddress(const ASTNode* declaration, const Token& token) const {
+        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+            for (const auto& variable : *it) {
+                if (variable.second.declaration == declaration) {
+                    return variable.second.value.operand;
+                }
+            }
+        }
+        auto found = capturePointers_.find(declaration);
+        if (found != capturePointers_.end()) {
+            return found->second;
+        }
+        throw error(token, "Captured variable is not available at the call");
+    }
     Value emitCall(const Token& token, const std::vector<std::unique_ptr<ASTNode>>& arguments) {
         Binding binding = resolveName(token.text);
         if (binding.kind == BindingKind::OuterVariable) {
@@ -829,12 +940,31 @@ private:
             throw error(token, "Function argument count mismatch");
         }
         std::string parameters;
+        if (analysisPass_) {
+            CallSite call{currentFunction_, &function, token, {}};
+            for (const auto& scope : scopes_) {
+                for (const auto& variable : scope) {
+                    if (variable.second.declaration) {
+                        call.visible.insert(variable.second.declaration);
+                    }
+                }
+            }
+            callSites_.push_back(std::move(call));
+        }
+        else {
+            for (const ASTNode* declaration : captureRequirements_[&function]) {
+                if (!parameters.empty()) {
+                    parameters += ", ";
+                }
+                parameters += "ptr " + captureAddress(declaration, token);
+            }
+        }
         for (std::size_t i = 0; i < arguments.size(); ++i) {
             Value value = emitExpression(*arguments[i]);
             if (value.type != ValueType::Int) {
                 throw error(arguments[i]->token, "Function argument type mismatch");
             }
-            if (i > 0) {
+            if (!parameters.empty()) {
                 parameters += ", ";
             }
             parameters += "i32 " + value.operand;
@@ -856,7 +986,7 @@ private:
         }
         std::string result = registerName();
         output_ << "    " << result << " = load i32, ptr " << variable.value.operand << "\n";
-        return {ValueType::Int, result};
+        return {ValueType::Int, result, variable.value.constant};
     }
     std::string llvmType(const TypeInfo& type) const {
         if (!type.element) {
@@ -952,13 +1082,13 @@ private:
                     LexicalScope scope;
                     scope.functions = localFunctions_[i];
                     for (const auto& variable : scopes_[i]) {
-                        scope.variables.insert(variable.first);
+                        scope.variables.emplace(variable.first, variable.second);
                     }
                     outer.push_back(std::move(scope));
                 }
                 pendingFunctions_.push_back({child.get(), localFunctions_.back().at(child->token.text).symbol, std::move(outer)});
             }
-            else if (!terminated_) {
+            else if (!terminated_ || child->type == NodeType::CaptureDeclaration) {
                 emitStatement(*child);
             }
         }
@@ -974,6 +1104,37 @@ private:
         if (node.type == NodeType::Block) {
             emitBlock(node);
         }
+        else if (node.type == NodeType::CaptureDeclaration) {
+            if (!currentFunctionIsLocal_) {
+                throw error(node.token, "Capture is only allowed inside a local function");
+            }
+            for (const Token& name : node.operators) {
+                Binding binding = resolveName(name.text);
+                if (binding.kind == BindingKind::Variable && binding.variable->declaration &&
+                    explicitCaptures_.contains(binding.variable->declaration)) {
+                    throw error(name, "Duplicate capture");
+                }
+                if (binding.kind != BindingKind::OuterVariable || !binding.variable->declaration) {
+                    throw error(name, "Capture requires an outer local variable or parameter");
+                }
+                Variable variable = *binding.variable;
+                if (!explicitCaptures_.insert(variable.declaration).second) {
+                    throw error(name, "Duplicate capture");
+                }
+                if (analysisPass_) {
+                    auto& required = captureRequirements_[currentFunction_];
+                    if (std::find(required.begin(), required.end(), variable.declaration) == required.end()) {
+                        required.push_back(variable.declaration);
+                    }
+                    variable.value.operand = "%capture.analysis";
+                }
+                else {
+                    variable.value.operand = capturePointers_.at(variable.declaration);
+                }
+                variable.stored = true;
+                scopes_.back().emplace(name.text, std::move(variable));
+            }
+        }
         else if (node.type == NodeType::VariableDeclaration) {
             if (scopes_.back().contains(node.token.text) || localFunctions_.back().contains(node.token.text)) {
                 throw error(node.token, "Duplicate declaration '" + node.token.text + "'");
@@ -983,7 +1144,11 @@ private:
                 allocations_ << "    " << storage << " = alloca " << llvmType(*node.declaredType) << "\n";
                 initializeArray(*node.children[0], *node.declaredType, storage);
                 Value value{ValueType::Array, storage, std::nullopt, node.declaredType, node.mutableVariable};
-                scopes_.back().emplace(node.token.text, Variable{std::move(value), node.mutableVariable});
+                Variable variable{std::move(value), node.mutableVariable, true, &node, currentFunction_};
+                if (analysisPass_) {
+                    variableMetadata_.insert_or_assign(&node, variable);
+                }
+                scopes_.back().emplace(node.token.text, std::move(variable));
                 return;
             }
             if (node.children[0]->type == NodeType::ArrayInitializer) {
@@ -993,14 +1158,21 @@ private:
             if (value.type != ValueType::Int) {
                 throw error(node.token, "Expected int initializer");
             }
-            if (node.mutableVariable) {
+            bool stored = node.mutableVariable || requiresAddress(&node);
+            if (stored) {
                 std::string storage = registerName();
                 allocations_ << "    " << storage << " = alloca i32\n";
                 output_ << "    store i32 " << value.operand << ", ptr " << storage << "\n";
                 value.operand = std::move(storage);
+            }
+            if (node.mutableVariable) {
                 value.constant.reset();
             }
-            scopes_.back().emplace(node.token.text, Variable{std::move(value), node.mutableVariable});
+            Variable variable{std::move(value), node.mutableVariable, stored, &node, currentFunction_};
+            if (analysisPass_) {
+                variableMetadata_.insert_or_assign(&node, variable);
+            }
+            scopes_.back().emplace(node.token.text, std::move(variable));
         }
         else if (node.type == NodeType::Assignment) {
             if (node.children[0]->type != NodeType::Identifier && node.children[0]->type != NodeType::Index) {

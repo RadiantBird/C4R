@@ -1,0 +1,11 @@
+int main() {
+    int x = 42;
+    int a() {
+        int b() {
+            capture x;
+            return x;
+        }
+        return b();
+    }
+    return a();
+}
