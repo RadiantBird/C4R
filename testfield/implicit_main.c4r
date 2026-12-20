@@ -1,0 +1,5 @@
+int answer() {
+    return 42;
+}
+
+return answer;

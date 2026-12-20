@@ -69,8 +69,8 @@ public:
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
         };
         const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-        constexpr std::array<std::string_view, 12> keywords = {
-            "int", "mut", "const", "static", "auto", "var", "let", "function", "return", "if", "else", "while"
+        constexpr std::array<std::string_view, 13> keywords = {
+            "int", "void", "mut", "const", "static", "auto", "var", "let", "function", "return", "if", "else", "while"
         };
         while (pos < source_.size()) {
             char c = source_[pos];
@@ -113,7 +113,7 @@ public:
                 }
                 type = Operator;
             }
-            else if (std::string_view("(){},;").find(c) != std::string_view::npos) {
+            else if (std::string_view("()[]{},;").find(c) != std::string_view::npos) {
                 advance();
                 type = Punctuation;
             }
@@ -132,8 +132,14 @@ private:
 
 enum class NodeType {
     Program,
+    FunctionDefinition,
+    FunctionCall,
+    Parameter,
+    ExpressionStatement,
     VariableDeclaration,
     Assignment,
+    ArrayInitializer,
+    Index,
     WhileStatement,
     Block,
     IfStatement,
@@ -146,12 +152,19 @@ enum class NodeType {
     Identifier
 };
 
+struct TypeInfo {
+    std::shared_ptr<TypeInfo> element;
+    std::size_t length = 0;
+    bool isVoid = false;
+};
+
 struct ASTNode {
     NodeType type;
     Token token;
     std::vector<std::unique_ptr<ASTNode>> children;
     std::vector<Token> operators;
     bool mutableVariable = false;
+    std::shared_ptr<TypeInfo> declaredType;
 };
 
 class Parser {
@@ -165,7 +178,16 @@ public:
     std::unique_ptr<ASTNode> parse() {
         auto program = makeNode(NodeType::Program, current());
         while (current().type != EndOfFile) {
-            program->children.push_back(parseStatement());
+            if (current().type == Keyword && current().text == "function") {
+                throw std::runtime_error("Error: 'function' belongs in a variable or constant declaration, not a function definition.");
+            }
+            if ((current().type == Keyword && (current().text == "int" || current().text == "void" || current().text == "mut")) ||
+                (current().type == Identifier && current().text == "Array")) {
+                program->children.push_back(parseDeclaration(true));
+            }
+            else {
+                program->children.push_back(parseStatement());
+            }
         }
         return program;
     }
@@ -205,26 +227,42 @@ private:
         }
         if (current().type == Keyword && current().text == "return") {
             auto node = makeNode(NodeType::Return, tokens_[position_++]);
-            node->children.push_back(parseExpression());
+            if (current().text != ";") {
+                node->children.push_back(parseExpression());
+            }
             consume(Punctuation, ";", "Expected ';'");
             return node;
         }
         if (current().type == Punctuation && current().text == "{") {
             return parseBlock();
         }
-        if (current().type == Identifier) {
+        if (current().type == Identifier && current().text != "Array") {
+            std::size_t start = position_;
             Token name = tokens_[position_++];
+            auto target = parseIndexes(parseCall(makeNode(NodeType::Identifier, name)));
             if (current().type != Operator || (current().text != "=" && current().text != "+=" &&
                 current().text != "-=" && current().text != "*=" && current().text != "/=" && current().text != "%=")) {
-                error("Expected assignment operator");
+                position_ = start;
+                auto node = makeNode(NodeType::ExpressionStatement, name);
+                node->children.push_back(parseExpression());
+                consume(Punctuation, ";", "Expected ';'");
+                return node;
             }
             auto node = makeNode(NodeType::Assignment, name);
             node->operators.push_back(tokens_[position_++]);
+            node->children.push_back(std::move(target));
             node->children.push_back(parseExpression());
             consume(Punctuation, ";", "Expected ';'");
             return node;
         }
-        return parseDeclaration();
+        if (current().type == Integer || (current().type == Operator && current().text == "-") ||
+            (current().type == Punctuation && current().text == "(")) {
+            auto node = makeNode(NodeType::ExpressionStatement, current());
+            node->children.push_back(parseExpression());
+            consume(Punctuation, ";", "Expected ';'");
+            return node;
+        }
+        return parseDeclaration(false);
     }
 
     std::unique_ptr<ASTNode> parseBlock() {
@@ -264,20 +302,137 @@ private:
         return node;
     }
 
-    std::unique_ptr<ASTNode> parseDeclaration() {
+    std::unique_ptr<ASTNode> parseDeclaration(bool topLevel) {
         bool isMutable = false;
         if (current().type == Keyword && current().text == "mut") {
             ++position_;
             isMutable = true;
         }
-        consume(Keyword, "int", "Expected 'int'");
+        auto type = parseType();
         Token name = consume(Identifier, "", "Expected identifier");
+        if (current().type == Punctuation && current().text == "(") {
+            if (!topLevel || isMutable) {
+                error("Function definitions must be top-level and cannot be mutable");
+            }
+            auto function = makeNode(NodeType::FunctionDefinition, name);
+            function->declaredType = std::move(type);
+            ++position_;
+            if (current().text != ")") {
+                for (;;) {
+                    bool mutableParameter = false;
+                    if (current().type == Keyword && current().text == "mut") {
+                        ++position_;
+                        mutableParameter = true;
+                    }
+                    auto parameterType = parseType();
+                    Token parameterName = consume(Identifier, "", "Expected parameter name");
+                    auto parameter = makeNode(NodeType::Parameter, parameterName);
+                    parameter->declaredType = std::move(parameterType);
+                    parameter->mutableVariable = mutableParameter;
+                    function->children.push_back(std::move(parameter));
+                    if (current().text != ",") {
+                        break;
+                    }
+                    ++position_;
+                }
+            }
+            consume(Punctuation, ")", "Expected ')'");
+            function->children.push_back(parseBlock());
+            return function;
+        }
+        if (type->isVoid) {
+            error("Variable cannot have void type");
+        }
         consume(Operator, "=", "Expected '='");
         auto declaration = makeNode(NodeType::VariableDeclaration, name);
         declaration->mutableVariable = isMutable;
-        declaration->children.push_back(parseExpression());
+        declaration->declaredType = std::move(type);
+        if (current().type == Punctuation && current().text == "{") {
+            declaration->children.push_back(parseInitializer());
+        }
+        else {
+            declaration->children.push_back(parseExpression());
+        }
         consume(Punctuation, ";", "Expected ';'");
         return declaration;
+    }
+
+    std::shared_ptr<TypeInfo> parseType() {
+        if (current().type == Keyword && current().text == "void") {
+            ++position_;
+            auto type = std::make_shared<TypeInfo>();
+            type->isVoid = true;
+            return type;
+        }
+        if (current().type == Keyword && current().text == "int") {
+            ++position_;
+            return std::make_shared<TypeInfo>();
+        }
+        consume(Identifier, "Array", "Expected type");
+        consume(Operator, "<", "Expected '<'");
+        auto element = parseType();
+        if (element->isVoid) {
+            error("Array element cannot have void type");
+        }
+        consume(Punctuation, ",", "Expected ','");
+        Token length = consume(Integer, "", "Expected positive array length");
+        std::size_t size = 0;
+        auto parsed = std::from_chars(length.text.data(), length.text.data() + length.text.size(), size);
+        if (parsed.ec != std::errc{} || size == 0 || size > 2147483647) {
+            throw std::runtime_error("Invalid array length at " + std::to_string(length.line) + ":" + std::to_string(length.column));
+        }
+        consume(Operator, ">", "Expected '>'");
+        return std::make_shared<TypeInfo>(std::move(element), size);
+    }
+
+    std::unique_ptr<ASTNode> parseInitializer() {
+        auto node = makeNode(NodeType::ArrayInitializer, consume(Punctuation, "{", "Expected '{'"));
+        if (current().text != "}") {
+            for (;;) {
+                if (current().text == "{") {
+                    node->children.push_back(parseInitializer());
+                }
+                else {
+                    node->children.push_back(parseExpression());
+                }
+                if (current().text != ",") {
+                    break;
+                }
+                ++position_;
+            }
+        }
+        consume(Punctuation, "}", "Expected '}'");
+        return node;
+    }
+
+    std::unique_ptr<ASTNode> parseIndexes(std::unique_ptr<ASTNode> base) {
+        while (current().type == Punctuation && current().text == "[") {
+            auto node = makeNode(NodeType::Index, tokens_[position_++]);
+            node->children.push_back(std::move(base));
+            node->children.push_back(parseExpression());
+            consume(Punctuation, "]", "Expected ']'");
+            base = std::move(node);
+        }
+        return base;
+    }
+
+    std::unique_ptr<ASTNode> parseCall(std::unique_ptr<ASTNode> base) {
+        if (current().type == Punctuation && current().text == "(") {
+            auto call = makeNode(NodeType::FunctionCall, base->token);
+            ++position_;
+            if (current().text != ")") {
+                for (;;) {
+                    call->children.push_back(parseExpression());
+                    if (current().text != ",") {
+                        break;
+                    }
+                    ++position_;
+                }
+            }
+            consume(Punctuation, ")", "Expected ')'");
+            return call;
+        }
+        return base;
     }
 
     std::unique_ptr<ASTNode> parseExpression() {
@@ -329,7 +484,7 @@ private:
             node->children.push_back(parseUnary());
             return node;
         }
-        return parsePrimary();
+        return parseIndexes(parsePrimary());
     }
 
     std::unique_ptr<ASTNode> parsePrimary() {
@@ -340,7 +495,7 @@ private:
             return makeNode(NodeType::IntegerLiteral, tokens_[position_++]);
         }
         if (current().type == Identifier) {
-            return makeNode(NodeType::Identifier, tokens_[position_++]);
+            return parseCall(makeNode(NodeType::Identifier, tokens_[position_++]));
         }
         if (current().type == Punctuation && current().text == "(") {
             ++position_;
@@ -358,26 +513,51 @@ public:
         if (program.type != NodeType::Program) {
             throw std::invalid_argument("Expected program node");
         }
-        output_.str("");
-        output_.clear();
-        allocations_.str("");
-        allocations_.clear();
         needsTrap_ = false;
-        unreachableEvaluation_ = false;
-        scopes_.clear();
-        values_.clear();
-        nextRegister_ = 0;
-        nextBlock_ = 0;
-        terminated_ = false;
-        currentBlock_ = "entry";
-        scopes_.emplace_back();
-        values_.push_back({"", ValueType::Int, {}});
-        emitStatements(program);
-        if (!terminated_) {
-            output_ << "    ret i32 0\n";
+        functions_.clear();
+        globals_.clear();
+        const ASTNode* mainFunction = nullptr;
+        for (const auto& node : program.children) {
+            if (node->type != NodeType::FunctionDefinition) {
+                continue;
+            }
+            if (!functions_.emplace(node->token.text, node.get()).second) {
+                throw error(node->token, "Duplicate function definition");
+            }
+            if (node->declaredType->element) {
+                throw error(node->token, "Array function return types are not supported");
+            }
+            if (node->token.text == "main") {
+                mainFunction = node.get();
+                if (node->declaredType->isVoid || node->children.size() != 1) {
+                    throw error(node->token, "Invalid main signature");
+                }
+            }
+            for (std::size_t i = 0; i + 1 < node->children.size(); ++i) {
+                if (node->children[i]->declaredType->isVoid || node->children[i]->declaredType->element) {
+                    throw error(node->children[i]->token, "Invalid parameter type");
+                }
+            }
         }
-        output_ << "}\n";
-        std::string ir = "define i32 @main() {\nentry:\n" + allocations_.str() + output_.str();
+        std::string ir;
+        if (mainFunction) {
+            for (const auto& node : program.children) {
+                if (node->type == NodeType::VariableDeclaration) {
+                    ir += emitGlobal(*node);
+                }
+                else if (node->type != NodeType::FunctionDefinition) {
+                    throw error(node->token, "Top-level statements are not allowed with explicit main");
+                }
+            }
+        }
+        for (const auto& node : program.children) {
+            if (node->type == NodeType::FunctionDefinition) {
+                ir += emitFunction(*node, node->token.text == "main");
+            }
+        }
+        if (!mainFunction) {
+            ir += emitFunction(program, true);
+        }
         if (needsTrap_) {
             ir += "declare void @llvm.trap()\n";
         }
@@ -385,15 +565,18 @@ public:
     }
 
 private:
-    enum class ValueType { Int, Bool };
+    enum class ValueType { Int, Bool, Array, Void };
     struct Value {
         ValueType type;
         std::string operand;
         std::optional<long long> constant = std::nullopt;
+        std::shared_ptr<TypeInfo> arrayType;
+        bool writable = false;
     };
     struct Variable {
         Value value;
         bool isMutable;
+        bool stored = false;
     };
     struct ValueScope {
         std::string target;
@@ -404,12 +587,133 @@ private:
     std::ostringstream allocations_;
     std::vector<std::unordered_map<std::string, Variable>> scopes_;
     std::vector<ValueScope> values_;
+    std::unordered_map<std::string, const ASTNode*> functions_;
+    std::unordered_map<std::string, Variable> globals_;
     std::size_t nextRegister_ = 0;
     std::size_t nextBlock_ = 0;
     std::string currentBlock_;
     bool terminated_ = false;
     bool needsTrap_ = false;
     bool unreachableEvaluation_ = false;
+
+    std::string emitFunction(const ASTNode& function, bool entryPoint) {
+        output_.str("");
+        output_.clear();
+        allocations_.str("");
+        allocations_.clear();
+        unreachableEvaluation_ = false;
+        scopes_.clear();
+        values_.clear();
+        nextRegister_ = 0;
+        nextBlock_ = 0;
+        terminated_ = false;
+        currentBlock_ = "entry";
+        scopes_.emplace_back();
+        ValueType returnType = ValueType::Int;
+        if (!entryPoint && function.declaredType->isVoid) {
+            returnType = ValueType::Void;
+        }
+        values_.push_back({"", returnType, {}});
+        std::string name = "main";
+        std::string parameters;
+        if (function.type == NodeType::FunctionDefinition) {
+            name = function.token.text;
+            for (std::size_t i = 0; i + 1 < function.children.size(); ++i) {
+                const auto& parameter = *function.children[i];
+                if (scopes_.back().contains(parameter.token.text)) {
+                    throw error(parameter.token, "Duplicate parameter name");
+                }
+                if (i > 0) {
+                    parameters += ", ";
+                }
+                std::string argument = "%arg" + std::to_string(i);
+                parameters += "i32 " + argument;
+                Value value{ValueType::Int, argument};
+                if (parameter.mutableVariable) {
+                    std::string storage = registerName();
+                    allocations_ << "    " << storage << " = alloca i32\n";
+                    output_ << "    store i32 " << argument << ", ptr " << storage << "\n";
+                    value.operand = std::move(storage);
+                }
+                scopes_.back().emplace(parameter.token.text, Variable{std::move(value), parameter.mutableVariable});
+            }
+            emitStatements(*function.children.back());
+        }
+        else {
+            for (const auto& node : function.children) {
+                if (node->type != NodeType::FunctionDefinition && !terminated_) {
+                    emitStatement(*node);
+                }
+            }
+        }
+        if (!terminated_) {
+            if (returnType == ValueType::Void) {
+                output_ << "    ret void\n";
+            }
+            else if (entryPoint) {
+                output_ << "    ret i32 0\n";
+            }
+            else {
+                throw error(function.token, "Non-void function can finish without returning a value");
+            }
+        }
+        std::string resultType = "i32";
+        if (returnType == ValueType::Void) {
+            resultType = "void";
+        }
+        return "define " + resultType + " @" + name + "(" + parameters + ") {\nentry:\n" +
+            allocations_.str() + output_.str() + "}\n";
+    }
+
+    void validateGlobalConstant(const ASTNode& node) const {
+        if (node.type != NodeType::IntegerLiteral && node.type != NodeType::UnaryExpression &&
+            node.type != NodeType::BinaryExpression && node.type != NodeType::ChainedComparison) {
+            throw error(node.token, "Global initializer must be a constant expression");
+        }
+        for (const auto& child : node.children) {
+            validateGlobalConstant(*child);
+        }
+    }
+
+    std::string globalInitializer(const ASTNode& node, const TypeInfo& type) {
+        if (type.element) {
+            if (node.type != NodeType::ArrayInitializer || node.children.size() != type.length) {
+                throw error(node.token, "Array initializer element count mismatch");
+            }
+            std::string result = "[";
+            for (std::size_t i = 0; i < type.length; ++i) {
+                if (i > 0) {
+                    result += ", ";
+                }
+                result += llvmType(*type.element) + " " + globalInitializer(*node.children[i], *type.element);
+            }
+            return result + "]";
+        }
+        validateGlobalConstant(node);
+        Value value = emitExpression(node);
+        if (value.type != ValueType::Int || !value.constant) {
+            throw error(node.token, "Global initializer must be a constant int expression");
+        }
+        return std::to_string(*value.constant);
+    }
+
+    std::string emitGlobal(const ASTNode& node) {
+        if (globals_.contains(node.token.text) || functions_.contains(node.token.text)) {
+            throw error(node.token, "Duplicate global name");
+        }
+        std::string initializer = globalInitializer(*node.children[0], *node.declaredType);
+        std::string name = "@" + node.token.text;
+        Value value{ValueType::Int, name};
+        if (node.declaredType->element) {
+            value = {ValueType::Array, name, std::nullopt, node.declaredType, node.mutableVariable};
+        }
+        globals_.emplace(node.token.text, Variable{std::move(value), node.mutableVariable, true});
+        std::string kind = "constant ";
+        if (node.mutableVariable) {
+            kind = "global ";
+        }
+        return name + " = " + kind + llvmType(*node.declaredType) + " " + initializer + "\n";
+    }
 
     static std::runtime_error error(const Token& token, const std::string& message) {
         return std::runtime_error(message + " at " + std::to_string(token.line) + ":" + std::to_string(token.column));
@@ -432,15 +736,128 @@ private:
                 return found->second;
             }
         }
+        auto global = globals_.find(token.text);
+        if (global != globals_.end()) {
+            return global->second;
+        }
         throw error(token, "Undeclared identifier '" + token.text + "'");
     }
+    bool hasVariable(const std::string& name) const {
+        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+            if (it->contains(name)) {
+                return true;
+            }
+        }
+        return globals_.contains(name);
+    }
+    Value emitCall(const Token& token, const std::vector<std::unique_ptr<ASTNode>>& arguments) {
+        if (hasVariable(token.text)) {
+            throw error(token, "Variable is not callable");
+        }
+        auto found = functions_.find(token.text);
+        if (found == functions_.end()) {
+            throw error(token, "Undefined function '" + token.text + "'");
+        }
+        const ASTNode& function = *found->second;
+        if (arguments.size() + 1 != function.children.size()) {
+            throw error(token, "Function argument count mismatch");
+        }
+        std::string parameters;
+        for (std::size_t i = 0; i < arguments.size(); ++i) {
+            Value value = emitExpression(*arguments[i]);
+            if (value.type != ValueType::Int) {
+                throw error(arguments[i]->token, "Function argument type mismatch");
+            }
+            if (i > 0) {
+                parameters += ", ";
+            }
+            parameters += "i32 " + value.operand;
+        }
+        if (function.declaredType->isVoid) {
+            output_ << "    call void @" << token.text << "(" << parameters << ")\n";
+            return {ValueType::Void, ""};
+        }
+        std::string result = registerName();
+        output_ << "    " << result << " = call i32 @" << token.text << "(" << parameters << ")\n";
+        return {ValueType::Int, result};
+    }
     Value readVariable(const Variable& variable) {
-        if (!variable.isMutable) {
+        if (variable.value.type == ValueType::Array) {
+            return variable.value;
+        }
+        if (!variable.isMutable && !variable.stored) {
             return variable.value;
         }
         std::string result = registerName();
         output_ << "    " << result << " = load i32, ptr " << variable.value.operand << "\n";
         return {ValueType::Int, result};
+    }
+    std::string llvmType(const TypeInfo& type) const {
+        if (!type.element) {
+            return "i32";
+        }
+        return "[" + std::to_string(type.length) + " x " + llvmType(*type.element) + "]";
+    }
+    struct ElementAddress {
+        std::shared_ptr<TypeInfo> type;
+        std::string address;
+        bool writable;
+    };
+    ElementAddress emitIndexAddress(const ASTNode& node) {
+        Value base = emitExpression(*node.children[0]);
+        if (base.type != ValueType::Array) {
+            throw error(node.token, "Cannot index a non-array value");
+        }
+        Value index = emitExpression(*node.children[1]);
+        if (index.type != ValueType::Int) {
+            throw error(node.token, "Array index must be int");
+        }
+        if (index.constant && (*index.constant < 0 || *index.constant >= static_cast<long long>(base.arrayType->length))) {
+            throw error(node.token, "Array index out of bounds");
+        }
+        if (!index.constant) {
+            needsTrap_ = true;
+            std::string nonnegative = registerName();
+            std::string belowLength = registerName();
+            std::string valid = registerName();
+            std::string validBlock = blockName();
+            std::string trapBlock = blockName();
+            output_ << "    " << nonnegative << " = icmp sge i32 " << index.operand << ", 0\n";
+            output_ << "    " << belowLength << " = icmp slt i32 " << index.operand << ", " << base.arrayType->length << "\n";
+            output_ << "    " << valid << " = and i1 " << nonnegative << ", " << belowLength << "\n";
+            output_ << "    br i1 " << valid << ", label %" << validBlock << ", label %" << trapBlock << "\n";
+            startBlock(trapBlock);
+            output_ << "    call void @llvm.trap()\n    unreachable\n";
+            startBlock(validBlock);
+        }
+        std::string address = registerName();
+        output_ << "    " << address << " = getelementptr " << llvmType(*base.arrayType)
+                << ", ptr " << base.operand << ", i32 0, i32 " << index.operand << "\n";
+        return {base.arrayType->element, address, base.writable};
+    }
+    void initializeArray(const ASTNode& initializer, const TypeInfo& type, const std::string& address) {
+        if (initializer.type != NodeType::ArrayInitializer || initializer.children.size() != type.length) {
+            throw error(initializer.token, "Array initializer element count mismatch");
+        }
+        for (std::size_t i = 0; i < type.length; ++i) {
+            const ASTNode& element = *initializer.children[i];
+            std::string elementAddress = registerName();
+            output_ << "    " << elementAddress << " = getelementptr " << llvmType(type)
+                    << ", ptr " << address << ", i32 0, i32 " << i << "\n";
+            if (type.element->element) {
+                initializeArray(element, *type.element, elementAddress);
+            }
+            else {
+                if (element.type == NodeType::ArrayInitializer) {
+                    throw error(element.token, "Array initializer element type mismatch");
+                }
+                Value value = emitExpression(element);
+                if (value.type != ValueType::Int) {
+                    throw error(element.token, "Array initializer element type mismatch");
+                }
+                output_ << "    store i32 " << value.operand << ", ptr " << elementAddress << "\n";
+            }
+        }
     }
     void emitStatements(const ASTNode& node) {
         for (const auto& child : node.children) {
@@ -463,6 +880,17 @@ private:
             if (scopes_.back().contains(node.token.text)) {
                 throw error(node.token, "Duplicate declaration '" + node.token.text + "'");
             }
+            if (node.declaredType->element) {
+                std::string storage = registerName();
+                allocations_ << "    " << storage << " = alloca " << llvmType(*node.declaredType) << "\n";
+                initializeArray(*node.children[0], *node.declaredType, storage);
+                Value value{ValueType::Array, storage, std::nullopt, node.declaredType, node.mutableVariable};
+                scopes_.back().emplace(node.token.text, Variable{std::move(value), node.mutableVariable});
+                return;
+            }
+            if (node.children[0]->type == NodeType::ArrayInitializer) {
+                throw error(node.token, "Expected int initializer");
+            }
             Value value = emitExpression(*node.children[0]);
             if (value.type != ValueType::Int) {
                 throw error(node.token, "Expected int initializer");
@@ -477,16 +905,34 @@ private:
             scopes_.back().emplace(node.token.text, Variable{std::move(value), node.mutableVariable});
         }
         else if (node.type == NodeType::Assignment) {
+            if (node.children[0]->type != NodeType::Identifier && node.children[0]->type != NodeType::Index) {
+                throw error(node.token, "Assignment requires a variable or array element");
+            }
             Variable variable = findVariable(node.token);
             if (!variable.isMutable) {
                 throw error(node.token, "Cannot assign to immutable variable '" + node.token.text + "'");
             }
             const Token& assignment = node.operators[0];
+            std::string address = variable.value.operand;
+            if (node.children[0]->type == NodeType::Index) {
+                ElementAddress element = emitIndexAddress(*node.children[0]);
+                if (!element.writable) {
+                    throw error(node.token, "Cannot assign to immutable array");
+                }
+                if (element.type->element) {
+                    throw error(node.token, "Array assignment is not supported");
+                }
+                address = element.address;
+                variable = {{ValueType::Int, address}, true};
+            }
+            else if (variable.value.type == ValueType::Array) {
+                throw error(node.token, "Array assignment is not supported");
+            }
             std::optional<Value> left;
             if (assignment.text != "=") {
                 left = readVariable(variable);
             }
-            Value value = emitExpression(*node.children[0]);
+            Value value = emitExpression(*node.children[1]);
             if (left) {
                 Token operation = assignment;
                 operation.text.pop_back();
@@ -495,7 +941,7 @@ private:
             if (value.type != variable.value.type) {
                 throw error(node.token, "Assignment type mismatch");
             }
-            output_ << "    store i32 " << value.operand << ", ptr " << variable.value.operand << "\n";
+            output_ << "    store i32 " << value.operand << ", ptr " << address << "\n";
         }
         else if (node.type == NodeType::WhileStatement) {
             std::string conditionBlock = blockName();
@@ -519,23 +965,43 @@ private:
             startBlock(exitBlock);
         }
         else if (node.type == NodeType::Return) {
-            Value value = emitExpression(*node.children[0]);
+            Value value{ValueType::Void, ""};
+            if (!node.children.empty()) {
+                value = emitExpression(*node.children[0]);
+                if (value.type == ValueType::Void) {
+                    throw error(node.token, "Void function cannot be used as a value");
+                }
+            }
+            if (value.type == ValueType::Array) {
+                throw error(node.token, "Cannot return an array");
+            }
             auto& scope = values_.back();
             if (scope.type && *scope.type != value.type) {
                 throw error(node.token, "Return type mismatch");
             }
             scope.type = value.type;
             if (scope.target.empty()) {
-                output_ << "    ret i32 " << value.operand << "\n";
+                if (value.type == ValueType::Void) {
+                    output_ << "    ret void\n";
+                }
+                else {
+                    output_ << "    ret i32 " << value.operand << "\n";
+                }
                 terminated_ = true;
             }
             else {
+                if (value.type == ValueType::Void) {
+                    throw error(node.token, "If expression requires a return value");
+                }
                 scope.incoming.emplace_back(value.operand, currentBlock_);
                 branch(scope.target);
             }
         }
         else if (node.type == NodeType::IfStatement) {
             emitIf(node, false);
+        }
+        else if (node.type == NodeType::ExpressionStatement) {
+            emitExpression(*node.children[0]);
         }
         else {
             throw error(node.token, "Invalid statement");
@@ -619,7 +1085,25 @@ private:
             return {ValueType::Int, node.token.text, value};
         }
         if (node.type == NodeType::Identifier) {
-            return readVariable(findVariable(node.token));
+            if (hasVariable(node.token.text)) {
+                return readVariable(findVariable(node.token));
+            }
+            if (functions_.contains(node.token.text)) {
+                return emitCall(node.token, node.children);
+            }
+            throw error(node.token, "Undeclared identifier '" + node.token.text + "'");
+        }
+        if (node.type == NodeType::FunctionCall) {
+            return emitCall(node.token, node.children);
+        }
+        if (node.type == NodeType::Index) {
+            ElementAddress element = emitIndexAddress(node);
+            if (element.type->element) {
+                return {ValueType::Array, element.address, std::nullopt, element.type, element.writable};
+            }
+            std::string result = registerName();
+            output_ << "    " << result << " = load i32, ptr " << element.address << "\n";
+            return {ValueType::Int, result};
         }
         if (node.type == NodeType::IfExpression) {
             return emitIf(node, true);
@@ -695,7 +1179,9 @@ private:
     Value emitBinary(const Token& token, const Value& left, const Value& right) {
         const std::string& op = token.text;
         bool comparison = op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
-        if (left.type != right.type || (!comparison && left.type != ValueType::Int)) {
+        if (left.type == ValueType::Array || right.type == ValueType::Array ||
+            left.type == ValueType::Void || right.type == ValueType::Void ||
+            left.type != right.type || (!comparison && left.type != ValueType::Int)) {
             throw error(token, "Operand type mismatch");
         }
         if (comparison && left.type != ValueType::Int && op != "==" && op != "!=") {
