@@ -39,7 +39,12 @@ std::string Assembler::assemblePass(const ASTNode& program) {
     }
     needsTrap_ = false;
     intrinsics_.clear();
-    functions_.clear();
+    declarationScopes_.clear();
+    irNames_.clear();
+    globalDeclarations_.clear();
+    functionDeclarations_.clear();
+    symbols_.clear();
+    currentNamespace_ = &symbols_.root();
     globals_.clear();
     scopes_.clear();
     localFunctions_.clear();
@@ -50,38 +55,29 @@ std::string Assembler::assemblePass(const ASTNode& program) {
     nextLocalFunction_ = 0;
     const ASTNode* mainFunction = nullptr;
     for (const auto& node : program.children) {
-        if (node->type != NodeType::FunctionDefinition) {
-            continue;
-        }
-        if (!functions_.emplace(node->token.text, node.get()).second) {
-            throw error(node->token, "Duplicate function definition");
-        }
-        if (node->token.text == "main") {
+        if (node->type == NodeType::FunctionDefinition && node->token.text == "main") {
             mainFunction = node.get();
-            if (!node->typeParameters.empty() || valueType(*node->declaredType) != ValueType::Int || node->children.size() != 1) {
-                throw error(node->token, "Invalid main signature");
-            }
-        }
-        for (std::size_t i = 0; i + 1 < node->children.size(); ++i) {
-            if (node->children[i]->declaredType->isVoid) {
-                throw error(node->children[i]->token, "Invalid parameter type");
-            }
         }
     }
+    registerDeclarations(program, symbols_.root(), mainFunction != nullptr);
     std::string ir;
+    for (const ASTNode* node : globalDeclarations_) {
+        currentNamespace_ = declarationScopes_.at(node);
+        ir += emitGlobal(*node);
+    }
     if (mainFunction) {
+        if (!mainFunction->typeParameters.empty() || valueType(*mainFunction->declaredType) != ValueType::Int || mainFunction->children.size() != 1) {
+            throw error(mainFunction->token, "Invalid main signature");
+        }
         for (const auto& node : program.children) {
-            if (node->type == NodeType::VariableDeclaration) {
-                ir += emitGlobal(*node);
-            }
-            else if (node->type != NodeType::FunctionDefinition) {
+            if (node->type != NodeType::VariableDeclaration && node->type != NodeType::FunctionDefinition && node->type != NodeType::NamespaceDefinition) {
                 throw error(node->token, "Top-level statements are not allowed with explicit main");
             }
         }
     }
-    for (const auto& node : program.children) {
-        if (node->type == NodeType::FunctionDefinition && node->typeParameters.empty()) {
-            ir += emitFunction(*node, node->token.text == "main");
+    for (const ASTNode* node : functionDeclarations_) {
+        if (node->typeParameters.empty()) {
+            ir += emitFunction(*node, node == mainFunction);
         }
     }
     if (!mainFunction) {
@@ -105,6 +101,47 @@ std::string Assembler::assemblePass(const ASTNode& program) {
         ir += "declare { " + type + ", i1 } @" + name + "(" + type + ", " + type + ")\n";
     }
     return ir;
+}
+
+void Assembler::registerDeclarations(const ASTNode& node, NamespaceScope& scope, bool explicitMain) {
+    for (const auto& child : node.children) {
+        if (child->type == NodeType::NamespaceDefinition) {
+            NamespaceScope* nested = symbols_.declareNamespace(scope, child->token);
+            if (!nested) {
+                throw error(child->token, "Duplicate namespace or symbol");
+            }
+            registerDeclarations(*child, *nested, explicitMain);
+            continue;
+        }
+        bool function = child->type == NodeType::FunctionDefinition;
+        bool variable = child->type == NodeType::VariableDeclaration;
+        if (!function && !variable) {
+            if (node.type == NodeType::NamespaceDefinition) {
+                throw error(child->token, "Only declarations are allowed in a namespace");
+            }
+            continue;
+        }
+        if (variable && !scope.parent && !explicitMain) {
+            continue;
+        }
+        const Symbol* symbol = symbols_.declare(scope, child->token, function ? SymbolKind::Function : SymbolKind::Variable, *child);
+        if (!symbol) {
+            throw error(child->token, "Duplicate declaration '" + child->token.text + "'");
+        }
+        declarationScopes_[child.get()] = &scope;
+        irNames_[child.get()] = symbol->irName;
+        if (function) {
+            functionDeclarations_.push_back(child.get());
+            for (std::size_t i = 0; i + 1 < child->children.size(); ++i) {
+                if (child->children[i]->declaredType->isVoid) {
+                    throw error(child->children[i]->token, "Invalid parameter type");
+                }
+            }
+        }
+        else {
+            globalDeclarations_.push_back(child.get());
+        }
+    }
 }
 
 void Assembler::validateType(Type type, const std::unordered_set<std::string>& names, const Token& token) {
@@ -150,6 +187,7 @@ std::unique_ptr<ASTNode> Assembler::specialize(const ASTNode& node, const Substi
     copy->operators = node.operators;
     copy->mutableVariable = node.mutableVariable;
     copy->constantVariable = node.constantVariable;
+    copy->qualifiers = node.qualifiers;
     copy->declaredType = substitute(node.declaredType, bindings);
     copy->typeParameters = node.typeParameters;
     for (const auto& type : node.typeArguments) {
@@ -222,6 +260,7 @@ Assembler::FunctionSymbol Assembler::instantiate(const ASTNode& definition, cons
         instance.body->typeParameters.clear();
         instance.symbol = "c4r.generic." + definition.token.text + "." + std::to_string(scheduled_.size());
     }
+    declarationScopes_[instance.body.get()] = declarationScopes_.at(&definition);
     if (scheduled_.insert(instance.body.get()).second) {
         pendingFunctions_.push_back({instance.body.get(), instance.symbol, {}, &definition});
     }
@@ -265,6 +304,11 @@ bool Assembler::requiresAddress(const ASTNode* declaration) const {
 }
 
 std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, const std::string& localSymbol) {
+    auto scope = declarationScopes_.find(&function);
+    currentNamespace_ = &symbols_.root();
+    if (scope != declarationScopes_.end()) {
+        currentNamespace_ = scope->second;
+    }
     output_.str("");
     output_.clear();
     allocations_.str("");
@@ -303,6 +347,10 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
     }
     if (function.type == NodeType::FunctionDefinition || function.type == NodeType::FunctionExpression) {
         name = function.token.text;
+        auto irName = irNames_.find(&function);
+        if (irName != irNames_.end()) {
+            name = irName->second;
+        }
         if (!localSymbol.empty()) {
             name = localSymbol;
         }
@@ -340,7 +388,8 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
     }
     else {
         for (const auto& node : function.children) {
-            if (node->type != NodeType::FunctionDefinition && (!terminated_ || node->type == NodeType::CaptureDeclaration)) {
+            if (node->type != NodeType::FunctionDefinition && node->type != NodeType::NamespaceDefinition &&
+                (!terminated_ || node->type == NodeType::CaptureDeclaration)) {
                 emitStatement(*node);
             }
         }
@@ -414,18 +463,17 @@ std::string Assembler::globalInitializer(const ASTNode& node, const TypeInfo& ty
 }
 
 std::string Assembler::emitGlobal(const ASTNode& node) {
-    if (globals_.contains(node.token.text) || functions_.contains(node.token.text)) {
-        throw error(node.token, "Duplicate global name");
-    }
-    std::string name = "@" + node.token.text;
+    const std::string& symbol = irNames_.at(&node);
+    std::string name = "@" + symbol;
     if (node.declaredType->isFunction) {
-        if (node.children[0]->type == NodeType::Identifier && globals_.contains(node.children[0]->token.text)) {
+        if (node.children[0]->type == NodeType::Identifier &&
+            resolveName(node.children[0]->token.text, node.children[0]->qualifiers).kind == BindingKind::Variable) {
             throw error(node.children[0]->token, "Global initializer cannot reference a variable");
         }
         Value value = emitFunctionValue(*node.children[0]);
         std::string initializer = value.operand;
         value.operand = name;
-        globals_.emplace(node.token.text, Variable{std::move(value), node.mutableVariable, true});
+        globals_.emplace(symbol, Variable{std::move(value), node.mutableVariable, true});
         std::string kind = "constant ";
         if (node.mutableVariable) {
             kind = "global ";
@@ -456,7 +504,7 @@ std::string Assembler::emitGlobal(const ASTNode& node) {
         value.constant.reset();
         value.floatingConstant.reset();
     }
-    globals_.emplace(node.token.text, Variable{std::move(value), node.mutableVariable, true, nullptr, nullptr, node.constantVariable});
+    globals_.emplace(symbol, Variable{std::move(value), node.mutableVariable, true, nullptr, nullptr, node.constantVariable});
     std::string kind = "constant ";
     if (node.mutableVariable) {
         kind = "global ";
@@ -483,7 +531,8 @@ void Assembler::branch(const std::string& destination) {
     terminated_ = true;
 }
 
-Assembler::Binding Assembler::resolveName(const std::string& name) const {
+Assembler::Binding Assembler::resolveName(const std::string& name, const std::vector<Token>& qualifiers) const {
+    if (qualifiers.empty()) {
     for (std::size_t i = scopes_.size(); i > 0; --i) {
         auto variable = scopes_[i - 1].find(name);
         if (variable != scopes_[i - 1].end()) {
@@ -504,13 +553,16 @@ Assembler::Binding Assembler::resolveName(const std::string& name) const {
             return {BindingKind::Function, nullptr, function->second};
         }
     }
-    auto global = globals_.find(name);
-    if (global != globals_.end()) {
-        return {BindingKind::Variable, &global->second};
     }
-    auto function = functions_.find(name);
-    if (function != functions_.end()) {
-        return {BindingKind::Function, nullptr, {function->second, name}};
+    const Symbol* symbol = symbols_.lookup(*currentNamespace_, qualifiers, Token{Identifier, name, 0, 0});
+    if (symbol && symbol->kind == SymbolKind::Function) {
+        return {BindingKind::Function, nullptr, {symbol->declaration, symbol->irName}};
+    }
+    if (symbol && symbol->kind == SymbolKind::Variable) {
+        auto global = globals_.find(symbol->irName);
+        if (global != globals_.end()) {
+            return {BindingKind::Variable, &global->second};
+        }
     }
     return {};
 }
@@ -519,15 +571,19 @@ Assembler::Binding Assembler::resolveName(const std::string& name) const {
     throw std::runtime_error("Error: Accessing outer variable '" + token.text + "' requires an explicit capture.");
 }
 
-Assembler::Variable Assembler::findVariable(const Token& token) const {
-    Binding binding = resolveName(token.text);
+Assembler::Variable Assembler::findVariable(const ASTNode& node) const {
+    const ASTNode* target = &node;
+    while (target->type == NodeType::Index) {
+        target = target->children[0].get();
+    }
+    Binding binding = resolveName(target->token.text, target->qualifiers);
     if (binding.kind == BindingKind::OuterVariable) {
-        captureError(token);
+        captureError(target->token);
     }
     if (binding.kind == BindingKind::Variable) {
         return *binding.variable;
     }
-    throw error(token, "Undeclared variable '" + token.text + "'");
+    throw error(target->token, "Undeclared variable '" + target->token.text + "'");
 }
 
 std::string Assembler::captureAddress(const ASTNode* declaration, const Token& token) const {
@@ -548,7 +604,7 @@ std::string Assembler::captureAddress(const ASTNode* declaration, const Token& t
 Assembler::Value Assembler::emitCall(const ASTNode& call) {
     const auto& token = call.token;
     const auto& arguments = call.children;
-    Binding binding = resolveName(token.text);
+    Binding binding = resolveName(token.text, call.qualifiers);
     if (binding.kind == BindingKind::OuterVariable) {
         captureError(token);
     }
@@ -791,6 +847,7 @@ std::vector<Assembler::LexicalScope> Assembler::snapshotScopes() const {
 }
 
 Assembler::FunctionSymbol Assembler::scheduleFunctionExpression(const ASTNode& node) {
+    declarationScopes_[&node] = currentNamespace_;
     if (node.declaredType->element) {
         throw error(node.token, "Array function return types are not supported");
     }
@@ -828,7 +885,7 @@ Assembler::Value Assembler::emitFunctionValue(const ASTNode& node) {
         symbol = scheduleFunctionExpression(node);
     }
     else if (node.type == NodeType::Identifier) {
-        Binding binding = resolveName(node.token.text);
+        Binding binding = resolveName(node.token.text, node.qualifiers);
         if (binding.kind == BindingKind::OuterVariable) {
             captureError(node.token);
         }
@@ -871,6 +928,7 @@ void Assembler::emitStatements(const ASTNode& node) {
             }
         }
         std::string symbol = "c4r.local." + std::to_string(nextLocalFunction_++);
+        declarationScopes_[child.get()] = currentNamespace_;
         localFunctions_.back().emplace(child->token.text, FunctionSymbol{child.get(), std::move(symbol)});
     }
     for (const auto& child : node.children) {
@@ -1012,7 +1070,7 @@ void Assembler::emitStatement(const ASTNode& node) {
         if (node.children[0]->type != NodeType::Identifier && node.children[0]->type != NodeType::Index) {
             throw error(node.token, "Assignment requires a variable or array element");
         }
-        Variable variable = findVariable(node.token);
+        Variable variable = findVariable(*node.children[0]);
         if (!variable.isMutable) {
             throw error(node.token, "Cannot assign to immutable variable '" + node.token.text + "'");
         }
@@ -1251,7 +1309,7 @@ Assembler::Value Assembler::numericLiteral(const Token& token, std::optional<Val
 
 std::optional<Assembler::ValueType> Assembler::numericHint(const ASTNode& node) const {
     if (node.type == NodeType::Identifier) {
-        auto binding = resolveName(node.token.text);
+        auto binding = resolveName(node.token.text, node.qualifiers);
         if (binding.kind == BindingKind::Variable) {
             auto type = binding.variable->value.type;
             if (TypeHandler::integer(type) || TypeHandler::floating(type) || type == ValueType::UniChar) {
@@ -1301,7 +1359,7 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
         return {type, value.str(), value};
     }
     if (node.type == NodeType::Identifier) {
-        Binding binding = resolveName(node.token.text);
+        Binding binding = resolveName(node.token.text, node.qualifiers);
         if (binding.kind == BindingKind::OuterVariable) {
             captureError(node.token);
         }

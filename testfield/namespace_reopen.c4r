@@ -1,0 +1,28 @@
+namespace A {
+    mut int value = 10;
+}
+namespace B {
+    int value = 12;
+}
+namespace A {
+    T identity<T>(T x) {
+        return x + offset();
+    }
+    int offset() {
+        return 0;
+    }
+    void increment() {
+        value += 1;
+    }
+}
+namespace B {
+    int get() {
+        return value;
+    }
+}
+
+int main() {
+    A::increment();
+    A::value += 1;
+    return A::identity(A::value) + B::get() + 18;
+}

@@ -126,10 +126,10 @@ std::vector<Token> Lexer::tokenize() const {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
     };
     const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-    constexpr std::array<std::string_view, 17> keywords = {
+    constexpr std::array<std::string_view, 18> keywords = {
         "bool", "true", "false", "int", "void", "mut", "const", "static",
         "auto", "var", "let", "function", "return", "if", "else", "while",
-        "capture"
+        "capture", "namespace"
     };
     const auto is_whitespace = [](char c) {
         return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
@@ -202,6 +202,11 @@ std::vector<Token> Lexer::tokenize() const {
                     advance();
                 }
             }
+        }
+        else if (source_.compare(pos, 2, "::") == 0) {
+            advance();
+            advance();
+            type = ScopeResolution;
         }
         else if (source_.compare(pos, 2, "&&") == 0) {
             advance();

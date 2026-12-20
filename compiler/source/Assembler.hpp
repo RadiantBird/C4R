@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AST.hpp"
+#include "SymbolTable.hpp"
 #include <optional>
 #include <sstream>
 #include <unordered_map>
@@ -57,7 +58,12 @@ private:
     std::ostringstream allocations_;
     std::vector<std::unordered_map<std::string, Variable>> scopes_;
     std::vector<ValueScope> values_;
-    std::unordered_map<std::string, const ASTNode*> functions_;
+    SymbolTable symbols_;
+    NamespaceScope* currentNamespace_ = nullptr;
+    std::unordered_map<const ASTNode*, NamespaceScope*> declarationScopes_;
+    std::unordered_map<const ASTNode*, std::string> irNames_;
+    std::vector<const ASTNode*> globalDeclarations_;
+    std::vector<const ASTNode*> functionDeclarations_;
     std::unordered_map<std::string, Variable> globals_;
     std::vector<std::unordered_map<std::string, FunctionSymbol>> localFunctions_;
     std::vector<LexicalScope> outerScopes_;
@@ -89,6 +95,7 @@ private:
 
     using Type = std::shared_ptr<TypeInfo>;
     using Substitutions = std::unordered_map<std::string, Type>;
+    void registerDeclarations(const ASTNode& node, NamespaceScope& scope, bool explicitMain);
     struct Instance {
         std::unique_ptr<ASTNode> body;
         std::string symbol;
@@ -129,9 +136,9 @@ private:
         const Variable* variable = nullptr;
         FunctionSymbol function{nullptr, ""};
     };
-    Binding resolveName(const std::string& name) const;
+    Binding resolveName(const std::string& name, const std::vector<Token>& qualifiers = {}) const;
     [[noreturn]] void captureError(const Token& token) const;
-    Variable findVariable(const Token& token) const;
+    Variable findVariable(const ASTNode& node) const;
     std::string captureAddress(const ASTNode* declaration, const Token& token) const;
     Value emitCall(const ASTNode& call);
     Value emitFunctionCall(const ASTNode& definition, std::string callee, const Token& token,

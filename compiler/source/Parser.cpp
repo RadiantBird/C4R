@@ -22,12 +22,95 @@ Parser::Parser(std::vector<Token> tokens) : tokens_(std::move(tokens)) {
 std::unique_ptr<ASTNode> Parser::parse() {
     auto program = makeNode(NodeType::Program, current());
     while (current().type != EndOfFile) {
-        program->children.push_back(parseStatement());
+        program->children.push_back(parseNamespaceMember());
     }
     return program;
 }
 
 const Token& Parser::current() const { return tokens_[position_]; }
+
+std::size_t Parser::closingBrace(std::size_t opening) const {
+    std::size_t depth = 0;
+    for (std::size_t i = opening; i < tokens_.size(); ++i) {
+        if (tokens_[i].text == "{") {
+            ++depth;
+        }
+        else if (tokens_[i].text == "}") {
+            --depth;
+            if (depth == 0) {
+                return i;
+            }
+        }
+    }
+    return tokens_.size() - 1;
+}
+
+std::unique_ptr<ASTNode> Parser::parseNamespaceMember() {
+    if (current().text == "namespace") {
+        return parseNamespace();
+    }
+    if (current().text == "{") {
+        std::size_t end = closingBrace(position_);
+        if (end + 2 < tokens_.size() && tokens_[end + 1].text == "namespace" &&
+            tokens_[end + 2].type == Identifier &&
+            (end + 3 >= tokens_.size() || tokens_[end + 3].text != "{")) {
+            return parseNamespace();
+        }
+    }
+    return parseStatement();
+}
+
+std::unique_ptr<ASTNode> Parser::parseNamespace() {
+    std::optional<Token> prefix;
+    if (current().text == "namespace") {
+        ++position_;
+        prefix = consume(Identifier, "", "Expected namespace name");
+    }
+    consume(Punctuation, "{", "Expected '{'");
+    auto node = makeNode(NodeType::NamespaceDefinition, prefix.value_or(current()));
+    while (current().type != EndOfFile && current().text != "}") {
+        node->children.push_back(parseNamespaceMember());
+    }
+    Token close = consume(Punctuation, "}", "Expected '}'");
+    bool suffix = false;
+    if (current().text == "namespace" && position_ + 1 < tokens_.size() && tokens_[position_ + 1].type == Identifier) {
+        std::size_t following = position_ + 2;
+        suffix = following >= tokens_.size() || tokens_[following].text != "{";
+        // A matching suffix may precede a separately named postfix block.
+        if (!suffix && prefix && prefix->text == tokens_[position_ + 1].text && close.line == current().line) {
+            std::size_t end = closingBrace(following);
+            if (end + 3 < tokens_.size() && tokens_[end + 1].text == "namespace" &&
+                tokens_[end + 2].type == Identifier && tokens_[end + 3].text != "{") {
+                suffix = true;
+            }
+        }
+    }
+    if (suffix) {
+        ++position_;
+        Token name = consume(Identifier, "", "Expected namespace name");
+        if (prefix && prefix->text != name.text) {
+            throw std::runtime_error("Namespace names do not match at " + std::to_string(name.line) + ":" + std::to_string(name.column));
+        }
+        node->token = std::move(name);
+    }
+    else if (!prefix) {
+        error("Expected postfix namespace name");
+    }
+    return node;
+}
+
+std::unique_ptr<ASTNode> Parser::parseName() {
+    Token name = consume(Identifier, "", "Expected identifier");
+    std::vector<Token> qualifiers;
+    while (current().type == ScopeResolution) {
+        qualifiers.push_back(std::move(name));
+        ++position_;
+        name = consume(Identifier, "", "Expected name after '::'");
+    }
+    auto node = makeNode(NodeType::Identifier, name);
+    node->qualifiers = std::move(qualifiers);
+    return node;
+}
 
 std::unique_ptr<ASTNode> Parser::makeNode(NodeType type, const Token& token) {
     return std::make_unique<ASTNode>(type, token, std::vector<std::unique_ptr<ASTNode>>{}, std::vector<Token>{});
@@ -81,8 +164,8 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
     }
     if (current().type == Identifier && current().text != "Array" && current().text != "unsigned" && tokens_[position_ + 1].type != Identifier) {
         std::size_t start = position_;
-        Token name = tokens_[position_++];
-        auto target = parseIndexes(parseCall(makeNode(NodeType::Identifier, name)));
+        Token name = current();
+        auto target = parseIndexes(parseCall(parseName()));
         if (current().type != Operator || (current().text != "=" && current().text != "+=" &&
             current().text != "-=" && current().text != "*=" && current().text != "/=" && current().text != "%=")) {
             position_ = start;
@@ -346,6 +429,7 @@ std::unique_ptr<ASTNode> Parser::parseCall(std::unique_ptr<ASTNode> base) {
     }
     if (current().type == Punctuation && current().text == "(") {
         auto call = makeNode(NodeType::FunctionCall, base->token);
+        call->qualifiers = std::move(base->qualifiers);
         call->typeArguments = std::move(types);
         ++position_;
         if (current().text != ")") {
@@ -455,7 +539,7 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
         return makeNode(NodeType::CharacterLiteral, tokens_[position_++]);
     }
     if (current().type == Identifier) {
-        return parseCall(makeNode(NodeType::Identifier, tokens_[position_++]));
+        return parseCall(parseName());
     }
     if (current().type == Punctuation && current().text == "(") {
         ++position_;

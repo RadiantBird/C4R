@@ -1,0 +1,17 @@
+namespace Outer {
+    int result() {
+        return Inner::value() + base();
+    }
+    namespace Inner {
+        int value() {
+            return base() + 2;
+        }
+    }
+    int base() {
+        return 20;
+    }
+}
+
+int main() {
+    return Outer::result();
+}

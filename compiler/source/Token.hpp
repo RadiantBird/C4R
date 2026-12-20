@@ -13,6 +13,7 @@ enum TokenType {
     Character,
     Operator,
     Punctuation,
+    ScopeResolution,
     EndOfFile
 };
 

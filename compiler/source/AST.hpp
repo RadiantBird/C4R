@@ -9,6 +9,7 @@ namespace c4r {
 
 enum class NodeType {
     Program,
+    NamespaceDefinition,
     FunctionDefinition,
     FunctionExpression,
     FunctionCall,
@@ -44,6 +45,7 @@ struct ASTNode {
     std::shared_ptr<TypeInfo> declaredType;
     std::vector<Token> typeParameters;
     std::vector<std::shared_ptr<TypeInfo>> typeArguments;
+    std::vector<Token> qualifiers;
 };
 
 } // namespace c4r

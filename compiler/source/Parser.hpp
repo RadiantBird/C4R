@@ -25,6 +25,10 @@ private:
     Token consume(TokenType type, std::string_view text, const std::string& message);
 
     std::unique_ptr<ASTNode> parseStatement();
+    std::unique_ptr<ASTNode> parseNamespaceMember();
+    std::unique_ptr<ASTNode> parseNamespace();
+    std::unique_ptr<ASTNode> parseName();
+    std::size_t closingBrace(std::size_t opening) const;
 
     std::unique_ptr<ASTNode> parseBlock();
 

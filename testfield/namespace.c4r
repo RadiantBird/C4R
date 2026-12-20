@@ -1,0 +1,15 @@
+namespace A {
+    int x = 10;
+}
+
+namespace B {
+    int x = 20;
+} namespace B
+
+{
+    int x = 12;
+} namespace C
+
+int main() {
+    return A::x + B::x + C::x;
+}

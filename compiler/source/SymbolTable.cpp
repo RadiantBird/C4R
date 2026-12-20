@@ -1,0 +1,90 @@
+#include "SymbolTable.hpp"
+
+namespace c4r {
+
+void SymbolTable::clear() {
+    root_ = {};
+}
+
+NamespaceScope& SymbolTable::root() {
+    return root_;
+}
+
+NamespaceScope* SymbolTable::declareNamespace(NamespaceScope& scope, const Token& name) {
+    if (scope.symbols.contains(name.text)) {
+        return nullptr;
+    }
+    auto& child = scope.namespaces[name.text];
+    if (!child) {
+        child = std::make_unique<NamespaceScope>();
+        child->name = name.text;
+        child->parent = &scope;
+    }
+    return child.get();
+}
+
+std::string SymbolTable::irName(const NamespaceScope& scope, const std::string& name) {
+    if (!scope.parent) {
+        return name;
+    }
+    std::vector<std::string> components;
+    for (auto current = &scope; current->parent; current = current->parent) {
+        components.push_back(current->name);
+    }
+    std::string result = "c4r.ns.";
+    for (auto it = components.rbegin(); it != components.rend(); ++it) {
+        result += std::to_string(it->size()) + *it + ".";
+    }
+    return result + std::to_string(name.size()) + name;
+}
+
+const Symbol* SymbolTable::declare(NamespaceScope& scope, const Token& name, SymbolKind kind, const ASTNode& declaration) {
+    if (scope.namespaces.contains(name.text) || scope.symbols.contains(name.text)) {
+        return nullptr;
+    }
+    auto [it, inserted] = scope.symbols.emplace(name.text, Symbol{kind, &declaration, irName(scope, name.text)});
+    if (!inserted) {
+        return nullptr;
+    }
+    return &it->second;
+}
+
+const Symbol* SymbolTable::lookup(const NamespaceScope& scope, const std::vector<Token>& qualifiers, const Token& name) const {
+    const NamespaceScope* current = &scope;
+    if (qualifiers.empty()) {
+        for (; current; current = current->parent) {
+            auto found = current->symbols.find(name.text);
+            if (found != current->symbols.end()) {
+                return &found->second;
+            }
+        }
+        return nullptr;
+    }
+    for (; current; current = current->parent) {
+        auto found = current->namespaces.find(qualifiers[0].text);
+        if (found != current->namespaces.end()) {
+            current = found->second.get();
+            break;
+        }
+        if (current->symbols.contains(qualifiers[0].text)) {
+            return nullptr;
+        }
+    }
+    if (!current) {
+        return nullptr;
+    }
+    for (std::size_t i = 1; i < qualifiers.size(); ++i) {
+        auto found = current->namespaces.find(qualifiers[i].text);
+        if (found == current->namespaces.end()) {
+            return nullptr;
+        }
+        current = found->second.get();
+    }
+    auto found = current->symbols.find(name.text);
+    if (found == current->symbols.end()) {
+        return nullptr;
+    }
+    return &found->second;
+}
+
+} // namespace c4r
