@@ -1,0 +1,4 @@
+function var y = int x(int a, int b) {
+    return a + b;
+};
+return y(2, 3);

@@ -1,0 +1,7 @@
+int add(int a, int b) { return a + b; }
+int sub(int a, int b) { return a - b; }
+mut function var operation = add;
+int x = operation(10, 3);
+operation = sub;
+int y = operation(10, 3);
+return x + y;

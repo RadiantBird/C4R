@@ -1,0 +1,4 @@
+int answer() { return 42; }
+function var f = answer;
+int x = answer;
+return f() + x;
