@@ -1,0 +1,9 @@
+int n = 97;
+mut int divisor = 2;
+while (divisor * divisor <= n) {
+    if (n % divisor == 0) {
+        return 0;
+    }
+    divisor += 1;
+}
+return 1;

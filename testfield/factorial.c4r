@@ -1,0 +1,7 @@
+mut int result = 1;
+mut int n = 5;
+while (n > 1) {
+    result *= n;
+    n -= 1;
+}
+return result;

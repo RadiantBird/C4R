@@ -1,0 +1,10 @@
+mut int a = 0;
+mut int b = 1;
+mut int i = 0;
+while (i < 10) {
+    int next = a + b;
+    a = b;
+    b = next;
+    i += 1;
+}
+return a;

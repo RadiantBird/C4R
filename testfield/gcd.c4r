@@ -1,0 +1,8 @@
+mut int a = 48;
+mut int b = 18;
+while (b != 0) {
+    int remainder = a % b;
+    a = b;
+    b = remainder;
+}
+return a;

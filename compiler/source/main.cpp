@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -67,8 +69,8 @@ public:
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
         };
         const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-        constexpr std::array<std::string_view, 11> keywords = {
-            "int", "mut", "const", "static", "auto", "var", "let", "function", "return", "if", "else"
+        constexpr std::array<std::string_view, 12> keywords = {
+            "int", "mut", "const", "static", "auto", "var", "let", "function", "return", "if", "else", "while"
         };
         while (pos < source_.size()) {
             char c = source_[pos];
@@ -101,9 +103,9 @@ public:
                 do { advance(); } while (pos < source_.size() && is_digit(source_[pos]));
                 type = Integer;
             }
-            else if (std::string_view("=+-*/!<>").find(c) != std::string_view::npos) {
+            else if (std::string_view("=+-*/%!<>").find(c) != std::string_view::npos) {
                 advance();
-                if ((c == '=' || c == '!' || c == '<' || c == '>') && pos < source_.size() && source_[pos] == '=') {
+                if (pos < source_.size() && source_[pos] == '=') {
                     advance();
                 }
                 else if (c == '!') {
@@ -131,6 +133,8 @@ private:
 enum class NodeType {
     Program,
     VariableDeclaration,
+    Assignment,
+    WhileStatement,
     Block,
     IfStatement,
     IfExpression,
@@ -147,6 +151,7 @@ struct ASTNode {
     Token token;
     std::vector<std::unique_ptr<ASTNode>> children;
     std::vector<Token> operators;
+    bool mutableVariable = false;
 };
 
 class Parser {
@@ -187,6 +192,14 @@ private:
     }
 
     std::unique_ptr<ASTNode> parseStatement() {
+        if (current().type == Keyword && current().text == "while") {
+            auto node = makeNode(NodeType::WhileStatement, tokens_[position_++]);
+            consume(Punctuation, "(", "Expected '('");
+            node->children.push_back(parseExpression());
+            consume(Punctuation, ")", "Expected ')'");
+            node->children.push_back(parseBlock());
+            return node;
+        }
         if (current().type == Keyword && current().text == "if") {
             return parseIf(false);
         }
@@ -198,6 +211,18 @@ private:
         }
         if (current().type == Punctuation && current().text == "{") {
             return parseBlock();
+        }
+        if (current().type == Identifier) {
+            Token name = tokens_[position_++];
+            if (current().type != Operator || (current().text != "=" && current().text != "+=" &&
+                current().text != "-=" && current().text != "*=" && current().text != "/=" && current().text != "%=")) {
+                error("Expected assignment operator");
+            }
+            auto node = makeNode(NodeType::Assignment, name);
+            node->operators.push_back(tokens_[position_++]);
+            node->children.push_back(parseExpression());
+            consume(Punctuation, ";", "Expected ';'");
+            return node;
         }
         return parseDeclaration();
     }
@@ -240,10 +265,16 @@ private:
     }
 
     std::unique_ptr<ASTNode> parseDeclaration() {
+        bool isMutable = false;
+        if (current().type == Keyword && current().text == "mut") {
+            ++position_;
+            isMutable = true;
+        }
         consume(Keyword, "int", "Expected 'int'");
         Token name = consume(Identifier, "", "Expected identifier");
         consume(Operator, "=", "Expected '='");
         auto declaration = makeNode(NodeType::VariableDeclaration, name);
+        declaration->mutableVariable = isMutable;
         declaration->children.push_back(parseExpression());
         consume(Punctuation, ";", "Expected ';'");
         return declaration;
@@ -282,7 +313,7 @@ private:
 
     std::unique_ptr<ASTNode> parseTerm() {
         auto left = parseUnary();
-        while (current().type == Operator && (current().text == "*" || current().text == "/")) {
+        while (current().type == Operator && (current().text == "*" || current().text == "/" || current().text == "%")) {
             Token op = tokens_[position_++];
             auto expression = makeNode(NodeType::BinaryExpression, op);
             expression->children.push_back(std::move(left));
@@ -329,6 +360,10 @@ public:
         }
         output_.str("");
         output_.clear();
+        allocations_.str("");
+        allocations_.clear();
+        needsTrap_ = false;
+        unreachableEvaluation_ = false;
         scopes_.clear();
         values_.clear();
         nextRegister_ = 0;
@@ -337,13 +372,16 @@ public:
         currentBlock_ = "entry";
         scopes_.emplace_back();
         values_.push_back({"", ValueType::Int, {}});
-        output_ << "define i32 @main() {\nentry:\n";
         emitStatements(program);
         if (!terminated_) {
             output_ << "    ret i32 0\n";
         }
         output_ << "}\n";
-        return output_.str();
+        std::string ir = "define i32 @main() {\nentry:\n" + allocations_.str() + output_.str();
+        if (needsTrap_) {
+            ir += "declare void @llvm.trap()\n";
+        }
+        return ir;
     }
 
 private:
@@ -351,6 +389,11 @@ private:
     struct Value {
         ValueType type;
         std::string operand;
+        std::optional<long long> constant = std::nullopt;
+    };
+    struct Variable {
+        Value value;
+        bool isMutable;
     };
     struct ValueScope {
         std::string target;
@@ -358,12 +401,15 @@ private:
         std::vector<std::pair<std::string, std::string>> incoming;
     };
     std::ostringstream output_;
-    std::vector<std::unordered_map<std::string, Value>> scopes_;
+    std::ostringstream allocations_;
+    std::vector<std::unordered_map<std::string, Variable>> scopes_;
     std::vector<ValueScope> values_;
     std::size_t nextRegister_ = 0;
     std::size_t nextBlock_ = 0;
     std::string currentBlock_;
     bool terminated_ = false;
+    bool needsTrap_ = false;
+    bool unreachableEvaluation_ = false;
 
     static std::runtime_error error(const Token& token, const std::string& message) {
         return std::runtime_error(message + " at " + std::to_string(token.line) + ":" + std::to_string(token.column));
@@ -378,6 +424,23 @@ private:
     void branch(const std::string& destination) {
         output_ << "    br label %" << destination << "\n";
         terminated_ = true;
+    }
+    Variable findVariable(const Token& token) const {
+        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+            auto found = it->find(token.text);
+            if (found != it->end()) {
+                return found->second;
+            }
+        }
+        throw error(token, "Undeclared identifier '" + token.text + "'");
+    }
+    Value readVariable(const Variable& variable) {
+        if (!variable.isMutable) {
+            return variable.value;
+        }
+        std::string result = registerName();
+        output_ << "    " << result << " = load i32, ptr " << variable.value.operand << "\n";
+        return {ValueType::Int, result};
     }
     void emitStatements(const ASTNode& node) {
         for (const auto& child : node.children) {
@@ -404,7 +467,56 @@ private:
             if (value.type != ValueType::Int) {
                 throw error(node.token, "Expected int initializer");
             }
-            scopes_.back().emplace(node.token.text, std::move(value));
+            if (node.mutableVariable) {
+                std::string storage = registerName();
+                allocations_ << "    " << storage << " = alloca i32\n";
+                output_ << "    store i32 " << value.operand << ", ptr " << storage << "\n";
+                value.operand = std::move(storage);
+                value.constant.reset();
+            }
+            scopes_.back().emplace(node.token.text, Variable{std::move(value), node.mutableVariable});
+        }
+        else if (node.type == NodeType::Assignment) {
+            Variable variable = findVariable(node.token);
+            if (!variable.isMutable) {
+                throw error(node.token, "Cannot assign to immutable variable '" + node.token.text + "'");
+            }
+            const Token& assignment = node.operators[0];
+            std::optional<Value> left;
+            if (assignment.text != "=") {
+                left = readVariable(variable);
+            }
+            Value value = emitExpression(*node.children[0]);
+            if (left) {
+                Token operation = assignment;
+                operation.text.pop_back();
+                value = emitBinary(operation, *left, value);
+            }
+            if (value.type != variable.value.type) {
+                throw error(node.token, "Assignment type mismatch");
+            }
+            output_ << "    store i32 " << value.operand << ", ptr " << variable.value.operand << "\n";
+        }
+        else if (node.type == NodeType::WhileStatement) {
+            std::string conditionBlock = blockName();
+            std::string bodyBlock = blockName();
+            std::string exitBlock = blockName();
+            branch(conditionBlock);
+            startBlock(conditionBlock);
+            Value condition = emitExpression(*node.children[0]);
+            if (condition.type != ValueType::Bool) {
+                throw error(node.token, "While condition must be bool");
+            }
+            output_ << "    br i1 " << condition.operand << ", label %" << bodyBlock << ", label %" << exitBlock << "\n";
+            startBlock(bodyBlock);
+            bool wasUnreachable = unreachableEvaluation_;
+            unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant == 0);
+            emitBlock(*node.children[1]);
+            unreachableEvaluation_ = wasUnreachable;
+            if (!terminated_) {
+                branch(conditionBlock);
+            }
+            startBlock(exitBlock);
         }
         else if (node.type == NodeType::Return) {
             Value value = emitExpression(*node.children[0]);
@@ -441,6 +553,8 @@ private:
         if (expression) {
             values_.push_back({merge, std::nullopt, {}});
         }
+        bool wasUnreachable = unreachableEvaluation_;
+        unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant == 0);
         startBlock(yes);
         emitBlock(*node.children[1]);
         bool yesFalls = !terminated_;
@@ -451,6 +565,7 @@ private:
             branch(merge);
         }
         startBlock(no);
+        unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant != 0);
         if (node.children.size() == 3) {
             emitBlock(*node.children[2]);
         }
@@ -461,6 +576,7 @@ private:
             }
             branch(merge);
         }
+        unreachableEvaluation_ = wasUnreachable;
         if (expression) {
             ValueScope scope = std::move(values_.back());
             values_.pop_back();
@@ -495,16 +611,15 @@ private:
     }
     Value emitExpression(const ASTNode& node) {
         if (node.type == NodeType::IntegerLiteral) {
-            return {ValueType::Int, node.token.text};
+            long long value = 0;
+            auto parsed = std::from_chars(node.token.text.data(), node.token.text.data() + node.token.text.size(), value);
+            if (parsed.ec != std::errc{} || value > 2147483648LL) {
+                throw error(node.token, "Integer literal out of range");
+            }
+            return {ValueType::Int, node.token.text, value};
         }
         if (node.type == NodeType::Identifier) {
-            for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-                auto found = it->find(node.token.text);
-                if (found != it->end()) {
-                    return found->second;
-                }
-            }
-            throw error(node.token, "Undeclared identifier '" + node.token.text + "'");
+            return readVariable(findVariable(node.token));
         }
         if (node.type == NodeType::IfExpression) {
             return emitIf(node, true);
@@ -517,9 +632,18 @@ private:
                 merge = blockName();
             }
             Value result{ValueType::Bool, ""};
+            bool knownFalse = false;
             for (std::size_t i = 1; i < node.children.size(); ++i) {
+                bool wasUnreachable = unreachableEvaluation_;
+                if (knownFalse) {
+                    unreachableEvaluation_ = true;
+                }
                 Value right = emitExpression(*node.children[i]);
+                unreachableEvaluation_ = wasUnreachable;
                 result = emitBinary(node.operators[i - 1], left, right);
+                if (result.constant && *result.constant == 0) {
+                    knownFalse = true;
+                }
                 left = std::move(right);
                 if (i + 1 < node.children.size()) {
                     std::string next = blockName();
@@ -539,6 +663,12 @@ private:
                 }
                 output_ << "[ " << result.operand << ", %" << lastBlock << " ]\n";
                 result.operand = combined;
+                if (knownFalse) {
+                    result.constant = 0;
+                }
+                else {
+                    result.constant.reset();
+                }
             }
             return result;
         }
@@ -549,7 +679,11 @@ private:
             }
             std::string result = registerName();
             output_ << "    " << result << " = sub i32 0, " << operand.operand << "\n";
-            return {ValueType::Int, result};
+            std::optional<long long> constant;
+            if (operand.constant && *operand.constant <= 2147483648LL && *operand.constant >= -2147483647LL) {
+                constant = -*operand.constant;
+            }
+            return {ValueType::Int, result, constant};
         }
         if (node.type != NodeType::BinaryExpression) {
             throw error(node.token, "Invalid expression");
@@ -567,11 +701,37 @@ private:
         if (comparison && left.type != ValueType::Int && op != "==" && op != "!=") {
             throw error(token, "Ordered comparison requires int");
         }
+        if (op == "/" || op == "%") {
+            if (!unreachableEvaluation_ && right.constant && *right.constant == 0) {
+                throw error(token, "Division by zero");
+            }
+            if (!unreachableEvaluation_ && left.constant && right.constant && *left.constant == -2147483648LL && *right.constant == -1) {
+                throw error(token, "Signed division overflow");
+            }
+            needsTrap_ = true;
+            std::string zero = registerName();
+            std::string minimum = registerName();
+            std::string negativeOne = registerName();
+            std::string overflow = registerName();
+            std::string invalid = registerName();
+            std::string trap = blockName();
+            std::string valid = blockName();
+            output_ << "    " << zero << " = icmp eq i32 " << right.operand << ", 0\n";
+            output_ << "    " << minimum << " = icmp eq i32 " << left.operand << ", -2147483648\n";
+            output_ << "    " << negativeOne << " = icmp eq i32 " << right.operand << ", -1\n";
+            output_ << "    " << overflow << " = and i1 " << minimum << ", " << negativeOne << "\n";
+            output_ << "    " << invalid << " = or i1 " << zero << ", " << overflow << "\n";
+            output_ << "    br i1 " << invalid << ", label %" << trap << ", label %" << valid << "\n";
+            startBlock(trap);
+            output_ << "    call void @llvm.trap()\n    unreachable\n";
+            startBlock(valid);
+        }
         std::string instruction;
         if (op == "+") { instruction = "add"; }
         else if (op == "-") { instruction = "sub"; }
         else if (op == "*") { instruction = "mul"; }
         else if (op == "/") { instruction = "sdiv"; }
+        else if (op == "%") { instruction = "srem"; }
         else if (op == "==") { instruction = "icmp eq"; }
         else if (op == "!=") { instruction = "icmp ne"; }
         else if (op == "<") { instruction = "icmp slt"; }
@@ -584,8 +744,35 @@ private:
         if (left.type == ValueType::Int) { output_ << " i32 "; }
         else { output_ << " i1 "; }
         output_ << left.operand << ", " << right.operand << "\n";
-        if (comparison) { return {ValueType::Bool, result}; }
-        return {ValueType::Int, result};
+        if (comparison) {
+            std::optional<long long> constant;
+            if (left.constant && right.constant) {
+                if (op == "==") { constant = *left.constant == *right.constant; }
+                else if (op == "!=") { constant = *left.constant != *right.constant; }
+                else if (op == "<") { constant = *left.constant < *right.constant; }
+                else if (op == ">") { constant = *left.constant > *right.constant; }
+                else if (op == "<=") { constant = *left.constant <= *right.constant; }
+                else if (op == ">=") { constant = *left.constant >= *right.constant; }
+            }
+            return {ValueType::Bool, result, constant};
+        }
+        std::optional<long long> constant;
+        if (left.constant && right.constant) {
+            long long value = 0;
+            bool known = true;
+            if (op == "+") { value = *left.constant + *right.constant; }
+            else if (op == "-") { value = *left.constant - *right.constant; }
+            else if (op == "*") { value = *left.constant * *right.constant; }
+            else if ((op == "/" || op == "%") && (*right.constant == 0 ||
+                     (*left.constant == -2147483648LL && *right.constant == -1))) { known = false; }
+            else if (op == "/") { value = *left.constant / *right.constant; }
+            else if (op == "%") { value = *left.constant % *right.constant; }
+            else { known = false; }
+            if (known && value >= std::numeric_limits<int>::min() && value <= std::numeric_limits<int>::max()) {
+                constant = value;
+            }
+        }
+        return {ValueType::Int, result, constant};
     }
 };
 
