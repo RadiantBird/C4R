@@ -191,4 +191,26 @@ int main() {
 "Hello, world!\n";
 ```
 
+## 関数（型）
+
+関数は変数や定数に代入して呼び出すこともできます。
+
+```cpp
+function var y = int x(int a, int b) { return a+b; };
+f"{y(2, 3)}\n"; 
+```
+
+混乱を防ぐため、
+```
+Error: 'function' belongs in the variable declaration, not the function definition.
+```
+はコンパイラ開発時にすぐ実装することとします。
+
+誤っている宣言の例:
+```cpp
+function int f(int x) {
+    return x * 2;
+}
+```
+
 [詳細](runtime.md)
