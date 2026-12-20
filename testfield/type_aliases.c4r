@@ -1,0 +1,25 @@
+T identity<T>(T value) {
+    return value;
+}
+
+int main() {
+    char a = 1;
+    short b = 2;
+    int c = 3;
+    long d = 4;
+    unsigned char e = 5;
+    unsigned short f = 6;
+    unsigned int g = 7;
+    unsigned long h = 8;
+    if (identity<char>(a) == identity<int8>(a) && identity<i8>(a) == a &&
+        identity<short>(b) == identity<int16>(b) && identity<i16>(b) == b &&
+        identity<int>(c) == identity<int32>(c) && identity<i32>(c) == c &&
+        identity<long>(d) == identity<int64>(d) && identity<i64>(d) == d &&
+        identity<unsigned char>(e) == identity<uint8>(e) && identity<u8>(e) == e &&
+        identity<unsigned short>(f) == identity<uint16>(f) && identity<u16>(f) == f &&
+        identity<unsigned int>(g) == identity<uint32>(g) && identity<u32>(g) == g &&
+        identity<unsigned long>(h) == identity<uint64>(h) && identity<u64>(h) == h) {
+        return 42;
+    }
+    return 0;
+}

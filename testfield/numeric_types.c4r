@@ -1,0 +1,29 @@
+int64 twice(int64 x) {
+    return x * 2;
+}
+
+T identity<T>(T x) {
+    return x;
+}
+
+int main() {
+    int8 a = -128;
+    uint8 b = 255;
+    int16 c = -32768;
+    uint16 d = 65535;
+    int32 e = -2147483648;
+    uint32 f = 4294967295;
+    int64 g = -9223372036854775808;
+    uint64 h = 18446744073709551615;
+    float x = 1.5;
+    double y = 3.5;
+    float z = 1;
+    var defaultInt = 42;
+    var defaultFloat = 1.0;
+    Array<int16, 3> values = {10, 20, 30};
+    if (a < 0 && b > 0 && c < 0 && d > 0 && e < 0 && f > 0 && g < 0 && h > 0 &&
+        x + z < y && defaultFloat == 1.0 && twice(21) == 42 && identity(values[1]) == 20) {
+        return defaultInt;
+    }
+    return 0;
+}

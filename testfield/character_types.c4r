@@ -1,0 +1,22 @@
+T identity<T>(T value) {
+    return value;
+}
+
+int main() {
+    char a = 'A';
+    unsigned char b = 255;
+    unichar c = 'あ';
+    unichar d = 'A';
+    unichar e = '🌐';
+    i8 x = 127;
+    u64 y = 18446744073709551615;
+    char newline = '\n';
+    unichar escaped = '\U0001F310';
+    if (identity<char>(a) == identity<int8>(a) && identity<i8>(a) == 'A' &&
+        identity<unsigned char>(b) == identity<u8>(b) &&
+        c == '\u3042' && d == 'A' && e == escaped && newline == 10 &&
+        x == 127 && y == 18446744073709551615) {
+        return 42;
+    }
+    return 0;
+}

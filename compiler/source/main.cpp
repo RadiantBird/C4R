@@ -1,6 +1,10 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <iomanip>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +24,7 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include "BigInteger.h"
 
 namespace c4r {
 
@@ -27,6 +32,8 @@ enum TokenType {
     Keyword,
     Identifier,
     Integer,
+    Floating,
+    Character,
     Operator,
     Punctuation,
     EndOfFile
@@ -38,6 +45,94 @@ struct Token {
     std::size_t line;
     std::size_t column;
 };
+
+static std::uint32_t decodeCharacter(std::string_view literal) {
+    std::string_view text = literal.substr(1, literal.size() - 2);
+    if (text.empty()) {
+        throw std::runtime_error("Empty character literal");
+    }
+    std::uint32_t value = 0;
+    std::size_t consumed = 0;
+    if (text[0] == '\\') {
+        if (text.size() < 2) {
+            throw std::runtime_error("Invalid character escape");
+        }
+        consumed = 2;
+        switch (text[1]) {
+        case '\\': value = '\\'; break;
+        case '\'': value = '\''; break;
+        case '"': value = '"'; break;
+        case '0': value = 0; break;
+        case 'n': value = '\n'; break;
+        case 'r': value = '\r'; break;
+        case 't': value = '\t'; break;
+        case 'a': value = '\a'; break;
+        case 'b': value = '\b'; break;
+        case 'f': value = '\f'; break;
+        case 'v': value = '\v'; break;
+        case 'x':
+        case 'u':
+        case 'U': {
+            std::size_t digits = 2;
+            if (text[1] == 'u') { digits = 4; }
+            else if (text[1] == 'U') { digits = 8; }
+            if (text.size() != digits + 2) {
+                throw std::runtime_error("Invalid hexadecimal character escape");
+            }
+            auto parsed = std::from_chars(text.data() + 2, text.data() + text.size(), value, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
+                throw std::runtime_error("Invalid hexadecimal character escape");
+            }
+            consumed = text.size();
+            break;
+        }
+        default: throw std::runtime_error("Unknown character escape");
+        }
+    }
+    else {
+        auto first = static_cast<unsigned char>(text[0]);
+        std::uint32_t minimum = 0;
+        if (first < 0x80) {
+            value = first;
+            consumed = 1;
+        }
+        else if (first >= 0xC2 && first <= 0xDF) {
+            value = first & 0x1F;
+            consumed = 2;
+            minimum = 0x80;
+        }
+        else if (first >= 0xE0 && first <= 0xEF) {
+            value = first & 0x0F;
+            consumed = 3;
+            minimum = 0x800;
+        }
+        else if (first >= 0xF0 && first <= 0xF4) {
+            value = first & 0x07;
+            consumed = 4;
+            minimum = 0x10000;
+        }
+        else {
+            throw std::runtime_error("Invalid UTF-8 character");
+        }
+        if (text.size() < consumed) {
+            throw std::runtime_error("Invalid UTF-8 character");
+        }
+        for (std::size_t i = 1; i < consumed; ++i) {
+            auto next = static_cast<unsigned char>(text[i]);
+            if ((next & 0xC0) != 0x80) {
+                throw std::runtime_error("Invalid UTF-8 character");
+            }
+            value = (value << 6) | (next & 0x3F);
+        }
+        if (value < minimum) {
+            throw std::runtime_error("Invalid UTF-8 character");
+        }
+    }
+    if (consumed != text.size() || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) {
+        throw std::runtime_error("Character literal must contain one Unicode code point");
+    }
+    return value;
+}
 
 class PreProcessor {
 
@@ -106,16 +201,53 @@ public:
                 std::string_view word(source_.data() + start, pos - start);
                 type = std::find(keywords.begin(), keywords.end(), word) != keywords.end() ? Keyword : Identifier;
             }
+            else if (c == '\'') {
+                advance();
+                while (pos < source_.size() && source_[pos] != '\'' && source_[pos] != '\n' && source_[pos] != '\r') {
+                    if (source_[pos] == '\\') {
+                        advance();
+                        if (pos == source_.size() || source_[pos] == '\n' || source_[pos] == '\r') {
+                            break;
+                        }
+                    }
+                    advance();
+                }
+                if (pos == source_.size() || source_[pos] != '\'') {
+                    throw std::runtime_error("Unterminated character literal at " + std::to_string(start_line) + ":" + std::to_string(start_column));
+                }
+                advance();
+                type = Character;
+            }
             else if (is_digit(c)) {
                 do { advance(); } while (pos < source_.size() && is_digit(source_[pos]));
                 type = Integer;
+                if (pos < source_.size() && source_[pos] == '.') {
+                    type = Floating;
+                    advance();
+                    while (pos < source_.size() && is_digit(source_[pos])) {
+                        advance();
+                    }
+                }
+                if (pos < source_.size() && (source_[pos] == 'e' || source_[pos] == 'E')) {
+                    type = Floating;
+                    advance();
+                    if (pos < source_.size() && (source_[pos] == '+' || source_[pos] == '-')) {
+                        advance();
+                    }
+                    if (pos == source_.size() || !is_digit(source_[pos])) {
+                        throw std::runtime_error("Invalid floating literal");
+                    }
+                    while (pos < source_.size() && is_digit(source_[pos])) {
+                        advance();
+                    }
+                }
             }
             else if (source_.compare(pos, 2, "&&") == 0) {
                 advance();
                 advance();
                 type = Operator;
             }
-            else if (std::string_view("=+-*/%!<>").find(c) != std::string_view::npos) {
+            else if (std::string_view("=+-*/%!<>`").find(c) != std::string_view::npos) {
                 advance();
                 if (pos < source_.size() && source_[pos] == '=') {
                     advance();
@@ -163,12 +295,14 @@ enum class NodeType {
     ChainedComparison,
     BinaryExpression,
     IntegerLiteral,
+    FloatingLiteral,
+    CharacterLiteral,
     BooleanLiteral,
     Identifier
 };
 
 enum class ScalarKind {
-    Int32, Int = Int32, Int8, Int16, Int64, UInt8, UInt16, UInt32, UInt64, Float, Double, Bool, Void, Array, Function
+    Int32, Int = Int32, Int8, Int16, Int64, UInt8, UInt16, UInt32, UInt64, Float, Double, Bool, UniChar, Void, Array, Function
 };
 
 struct TypeInfo;
@@ -199,8 +333,10 @@ public:
     }
 
     static std::optional<ScalarKind> find(std::string_view name) {
-        if (name == "int") {
-            return ScalarKind::Int32;
+        for (const auto& alias : aliases_) {
+            if (alias.first == name) {
+                return alias.second;
+            }
         }
         for (const auto& type : types_) {
             if (type.name == name) {
@@ -210,8 +346,40 @@ public:
         return std::nullopt;
     }
 
+    static bool integer(ScalarKind kind) {
+        if (kind == ScalarKind::Array || kind == ScalarKind::Function) {
+            return false;
+        }
+        const auto& type = get(kind);
+        return type.bits > 1 && !type.isFloating && kind != ScalarKind::UniChar;
+    }
+
+    static bool floating(ScalarKind kind) {
+        return kind == ScalarKind::Float || kind == ScalarKind::Double;
+    }
+
+    static bool fits(ScalarKind kind, const BigInteger& value) {
+        const auto& type = get(kind);
+        BigInteger limit = BigInteger::power(2, type.bits);
+        if (type.isSigned) {
+            limit = limit / 2;
+            return value >= -limit && value < limit;
+        }
+        return value >= 0 && value < limit;
+    }
+
 private:
-    static constexpr std::array<ScalarType, 12> types_ = {{
+    static constexpr std::array<std::pair<std::string_view, ScalarKind>, 18> aliases_ = {{
+        {"char", ScalarKind::Int8}, {"i8", ScalarKind::Int8},
+        {"short", ScalarKind::Int16}, {"i16", ScalarKind::Int16},
+        {"int", ScalarKind::Int32}, {"i32", ScalarKind::Int32},
+        {"long", ScalarKind::Int64}, {"i64", ScalarKind::Int64},
+        {"unsigned char", ScalarKind::UInt8}, {"u8", ScalarKind::UInt8},
+        {"unsigned short", ScalarKind::UInt16}, {"u16", ScalarKind::UInt16},
+        {"unsigned int", ScalarKind::UInt32}, {"u32", ScalarKind::UInt32},
+        {"unsigned long", ScalarKind::UInt64}, {"u64", ScalarKind::UInt64}
+    }};
+    static constexpr std::array<ScalarType, 13> types_ = {{
         {ScalarKind::Int32, "int32", "i32", 32, true, false},
         {ScalarKind::Int8, "int8", "i8", 8, true, false},
         {ScalarKind::Int16, "int16", "i16", 16, true, false},
@@ -223,6 +391,7 @@ private:
         {ScalarKind::Float, "float", "float", 32, true, true},
         {ScalarKind::Double, "double", "double", 64, true, true},
         {ScalarKind::Bool, "bool", "i1", 1, false, false},
+        {ScalarKind::UniChar, "unichar", "i32", 32, false, false},
         {ScalarKind::Void, "void", "void", 0, false, false}
     }};
 };
@@ -233,6 +402,7 @@ struct TypeInfo {
     bool isVoid = false;
     bool isFunction = false;
     bool isBool = false;
+    bool inferred = false;
     ScalarKind scalar = ScalarKind::Int32;
     std::string parameterName;
 };
@@ -259,6 +429,7 @@ struct ASTNode {
     std::vector<std::unique_ptr<ASTNode>> children;
     std::vector<Token> operators;
     bool mutableVariable = false;
+    bool constantVariable = false;
     std::shared_ptr<TypeInfo> declaredType;
     std::vector<Token> typeParameters;
     std::vector<std::shared_ptr<TypeInfo>> typeArguments;
@@ -337,7 +508,7 @@ private:
         if (current().type == Punctuation && current().text == "{") {
             return parseBlock();
         }
-        if (current().type == Identifier && current().text != "Array" && tokens_[position_ + 1].type != Identifier) {
+        if (current().type == Identifier && current().text != "Array" && current().text != "unsigned" && tokens_[position_ + 1].type != Identifier) {
             std::size_t start = position_;
             Token name = tokens_[position_++];
             auto target = parseIndexes(parseCall(makeNode(NodeType::Identifier, name)));
@@ -356,7 +527,7 @@ private:
             consume(Punctuation, ";", "Expected ';'");
             return node;
         }
-        if (current().type == Integer || (current().type == Operator && current().text == "-") ||
+        if (current().type == Integer || current().type == Floating || current().type == Character || (current().type == Operator && current().text == "-") ||
             (current().type == Punctuation && current().text == "(")) {
             auto node = makeNode(NodeType::ExpressionStatement, current());
             node->children.push_back(parseExpression());
@@ -405,9 +576,14 @@ private:
 
     std::unique_ptr<ASTNode> parseDeclaration() {
         bool isMutable = false;
+        bool isConstant = false;
         if (current().type == Keyword && current().text == "mut") {
             ++position_;
             isMutable = true;
+        }
+        else if (current().type == Keyword && current().text == "const") {
+            ++position_;
+            isConstant = true;
         }
         std::shared_ptr<TypeInfo> type;
         if (current().type == Keyword && current().text == "function") {
@@ -435,6 +611,7 @@ private:
         consume(Operator, "=", "Expected '='");
         auto declaration = makeNode(NodeType::VariableDeclaration, name);
         declaration->mutableVariable = isMutable;
+        declaration->constantVariable = isConstant;
         declaration->declaredType = std::move(type);
         if (current().type == Punctuation && current().text == "{") {
             declaration->children.push_back(parseInitializer());
@@ -502,12 +679,24 @@ private:
             type->isVoid = true;
             return type;
         }
-        auto scalar = TypeHandler::find(current().text);
-        if (scalar && (*scalar == ScalarKind::Int32 || *scalar == ScalarKind::Bool)) {
+        std::string scalarName = current().text;
+        std::size_t scalarTokens = 1;
+        if (scalarName == "unsigned" && position_ + 1 < tokens_.size()) {
+            scalarName += " " + tokens_[position_ + 1].text;
+            scalarTokens = 2;
+        }
+        auto scalar = TypeHandler::find(scalarName);
+        if (scalar) {
             auto type = std::make_shared<TypeInfo>();
             type->scalar = *scalar;
             type->isBool = *scalar == ScalarKind::Bool;
+            position_ += scalarTokens;
+            return type;
+        }
+        if (current().type == Keyword && (current().text == "auto" || current().text == "var" || current().text == "let")) {
             ++position_;
+            auto type = std::make_shared<TypeInfo>();
+            type->inferred = true;
             return type;
         }
         if (current().type == Identifier && current().text != "Array") {
@@ -567,7 +756,7 @@ private:
         std::vector<std::shared_ptr<TypeInfo>> types;
         if (current().text == "<") {
             const auto saved = position_++;
-            while (current().text == "int" || current().text == "bool" || current().text == "Array" ||
+            while (TypeHandler::find(current().text) || current().text == "unsigned" || current().text == "Array" ||
                    std::find(typeNames_.begin(), typeNames_.end(), current().text) != typeNames_.end()) {
                 types.push_back(parseType());
                 if (current().text != ",") {
@@ -663,14 +852,21 @@ private:
             node->children.push_back(parseUnary());
             return node;
         }
-        return parseIndexes(parsePrimary());
+        auto left = parseIndexes(parsePrimary());
+        if (current().text == "`") {
+            auto node = makeNode(NodeType::BinaryExpression, tokens_[position_++]);
+            node->children.push_back(std::move(left));
+            node->children.push_back(parseUnary());
+            return node;
+        }
+        return left;
     }
 
     std::unique_ptr<ASTNode> parsePrimary() {
         if (current().text == "true" || current().text == "false") {
             return makeNode(NodeType::BooleanLiteral, tokens_[position_++]);
         }
-        if (current().type == Keyword && (current().text == "int" || current().text == "bool" || current().text == "void")) {
+        if (TypeHandler::find(current().text) || current().text == "unsigned") {
             auto type = parseType();
             Token name = consume(Identifier, "", "Expected function name");
             return parseFunction(std::move(type), name, NodeType::FunctionExpression);
@@ -680,6 +876,12 @@ private:
         }
         if (current().type == Integer) {
             return makeNode(NodeType::IntegerLiteral, tokens_[position_++]);
+        }
+        if (current().type == Floating) {
+            return makeNode(NodeType::FloatingLiteral, tokens_[position_++]);
+        }
+        if (current().type == Character) {
+            return makeNode(NodeType::CharacterLiteral, tokens_[position_++]);
         }
         if (current().type == Identifier) {
             return parseCall(makeNode(NodeType::Identifier, tokens_[position_++]));
@@ -715,6 +917,7 @@ private:
             throw std::invalid_argument("Expected program node");
         }
         needsTrap_ = false;
+        intrinsics_.clear();
         functions_.clear();
         globals_.clear();
         scopes_.clear();
@@ -734,7 +937,7 @@ private:
             }
             if (node->token.text == "main") {
                 mainFunction = node.get();
-                if (!node->typeParameters.empty() || node->declaredType->isBool || node->declaredType->element || node->declaredType->isVoid || node->children.size() != 1) {
+                if (!node->typeParameters.empty() || valueType(*node->declaredType) != ValueType::Int || node->children.size() != 1) {
                     throw error(node->token, "Invalid main signature");
                 }
             }
@@ -774,6 +977,12 @@ private:
         if (needsTrap_) {
             ir += "declare void @llvm.trap()\n";
         }
+        for (const auto& intrinsic : intrinsics_) {
+            auto separator = intrinsic.find('|');
+            std::string name = intrinsic.substr(0, separator);
+            std::string type = intrinsic.substr(separator + 1);
+            ir += "declare { " + type + ", i1 } @" + name + "(" + type + ", " + type + ")\n";
+        }
         return ir;
     }
 
@@ -781,10 +990,11 @@ private:
     struct Value {
         ValueType type;
         std::string operand;
-        std::optional<long long> constant = std::nullopt;
+        std::optional<BigInteger> constant = std::nullopt;
         std::shared_ptr<TypeInfo> arrayType;
         bool writable = false;
         const ASTNode* signature = nullptr;
+        std::optional<double> floatingConstant = std::nullopt;
     };
     struct Variable {
         Value value;
@@ -792,6 +1002,7 @@ private:
         bool stored = false;
         const ASTNode* declaration = nullptr;
         const ASTNode* owner = nullptr;
+        bool compileTime = false;
     };
     struct ValueScope {
         std::string target;
@@ -842,6 +1053,9 @@ private:
     bool terminated_ = false;
     bool needsTrap_ = false;
     bool unreachableEvaluation_ = false;
+    bool foldingConstants_ = false;
+    bool wideConstants_ = false;
+    std::unordered_set<std::string> intrinsics_;
 
     using Type = std::shared_ptr<TypeInfo>;
     using Substitutions = std::unordered_map<std::string, Type>;
@@ -893,6 +1107,7 @@ private:
         copy->token = node.token;
         copy->operators = node.operators;
         copy->mutableVariable = node.mutableVariable;
+        copy->constantVariable = node.constantVariable;
         copy->declaredType = substitute(node.declaredType, bindings);
         copy->typeParameters = node.typeParameters;
         for (const auto& type : node.typeArguments) {
@@ -940,8 +1155,9 @@ private:
         for (std::size_t i = 0; i < arguments.size(); ++i) {
             const auto& argument = arguments[i];
             Type type = argument.arrayType;
-            if (argument.type == ValueType::Int || argument.type == ValueType::Bool) {
+            if (argument.type != ValueType::Array && argument.type != ValueType::Function && argument.type != ValueType::Void) {
                 type = std::make_shared<TypeInfo>();
+                type->scalar = argument.type;
                 type->isBool = argument.type == ValueType::Bool;
             }
             if (!type) {
@@ -1109,7 +1325,8 @@ private:
     }
 
     void validateGlobalConstant(const ASTNode& node) const {
-        if (node.type != NodeType::BooleanLiteral && node.type != NodeType::IntegerLiteral && node.type != NodeType::UnaryExpression &&
+        if (node.type != NodeType::BooleanLiteral && node.type != NodeType::IntegerLiteral && node.type != NodeType::FloatingLiteral &&
+            node.type != NodeType::CharacterLiteral && node.type != NodeType::UnaryExpression &&
             node.type != NodeType::BinaryExpression && node.type != NodeType::ChainedComparison) {
             throw error(node.token, "Global initializer must be a constant expression");
         }
@@ -1118,7 +1335,7 @@ private:
         }
     }
 
-    std::string globalInitializer(const ASTNode& node, const TypeInfo& type) {
+    std::string globalInitializer(const ASTNode& node, const TypeInfo& type, Value* scalar = nullptr) {
         if (type.element) {
             if (node.type != NodeType::ArrayInitializer || node.children.size() != type.length) {
                 throw error(node.token, "Array initializer element count mismatch");
@@ -1133,11 +1350,23 @@ private:
             return result + "]";
         }
         validateGlobalConstant(node);
-        Value value = emitExpression(node);
-        if (value.type != valueType(type) || !value.constant) {
+        bool previous = foldingConstants_;
+        bool previousWide = wideConstants_;
+        foldingConstants_ = true;
+        wideConstants_ = previousWide;
+        Value value = emitExpression(node, valueType(type));
+        foldingConstants_ = previous;
+        wideConstants_ = previousWide;
+        if (value.type != valueType(type) || (!value.constant && !value.floatingConstant)) {
             throw error(node.token, "Global initializer must be a constant expression");
         }
-        return std::to_string(*value.constant);
+        if (TypeHandler::integer(value.type) && !TypeHandler::fits(value.type, *value.constant)) {
+            throw error(node.token, "Integer constant out of range");
+        }
+        if (scalar) {
+            *scalar = value;
+        }
+        return value.operand;
     }
 
     std::string emitGlobal(const ASTNode& node) {
@@ -1159,17 +1388,36 @@ private:
             }
             return name + " = " + kind + "ptr " + initializer + "\n";
         }
-        std::string initializer = globalInitializer(*node.children[0], *node.declaredType);
-        Value value{valueType(*node.declaredType), name};
-        if (node.declaredType->element) {
-            value = {ValueType::Array, name, std::nullopt, node.declaredType, node.mutableVariable};
+        Type type = node.declaredType;
+        if (type->inferred) {
+            validateGlobalConstant(*node.children[0]);
+            bool previousFolding = foldingConstants_;
+            foldingConstants_ = true;
+            Value inferred = emitExpression(*node.children[0]);
+            foldingConstants_ = previousFolding;
+            type = std::make_shared<TypeInfo>();
+            type->scalar = inferred.type;
+            type->isBool = inferred.type == ValueType::Bool;
         }
-        globals_.emplace(node.token.text, Variable{std::move(value), node.mutableVariable, true});
+        bool previousWide = wideConstants_;
+        wideConstants_ = node.constantVariable;
+        Value value{valueType(*type), name};
+        std::string initializer = globalInitializer(*node.children[0], *type, &value);
+        wideConstants_ = previousWide;
+        value.operand = name;
+        if (type->element) {
+            value = {ValueType::Array, name, std::nullopt, type, node.mutableVariable};
+        }
+        if (node.mutableVariable) {
+            value.constant.reset();
+            value.floatingConstant.reset();
+        }
+        globals_.emplace(node.token.text, Variable{std::move(value), node.mutableVariable, true, nullptr, nullptr, node.constantVariable});
         std::string kind = "constant ";
         if (node.mutableVariable) {
             kind = "global ";
         }
-        return name + " = " + kind + llvmType(*node.declaredType) + " " + initializer + "\n";
+        return name + " = " + kind + llvmType(*type) + " " + initializer + "\n";
     }
 
     static std::runtime_error error(const Token& token, const std::string& message) {
@@ -1279,8 +1527,21 @@ private:
             throw error(token, "Function argument count mismatch");
         }
         std::vector<Value> actual;
-        for (const auto& argument : arguments) {
-            Value value = emitExpression(*argument);
+        Substitutions explicitBindings;
+        for (std::size_t i = 0; i < types.size() && i < definition.typeParameters.size(); ++i) {
+            explicitBindings.emplace(definition.typeParameters[i].text, types[i]);
+        }
+        for (std::size_t i = 0; i < arguments.size(); ++i) {
+            const auto& argument = arguments[i];
+            Type formal = substitute(definition.children[i]->declaredType, explicitBindings);
+            std::optional<ValueType> expected;
+            if (formal->parameterName.empty() && !formal->element) {
+                expected = valueType(*formal);
+            }
+            Value value = emitExpression(*argument, expected);
+            if (expected && value.type != *expected && canWiden(value.type, *expected)) {
+                value = widen(std::move(value), *expected, argument->token);
+            }
             if (value.type == ValueType::Array) {
                 value.operand = loadAggregate(value);
             }
@@ -1354,7 +1615,9 @@ private:
             return value;
         }
         output_ << "    " << result << " = load " << scalarType(variable.value.type) << ", ptr " << variable.value.operand << "\n";
-        return {variable.value.type, result, variable.value.constant};
+        Value value = variable.value;
+        value.operand = std::move(result);
+        return value;
     }
     std::string loadAggregate(const Value& array) {
         auto result = registerName();
@@ -1393,11 +1656,22 @@ private:
             throw error(node.token, "Cannot index a non-array value");
         }
         Value index = emitExpression(*node.children[1]);
-        if (index.type != ValueType::Int) {
-            throw error(node.token, "Array index must be int");
+        if (!TypeHandler::integer(index.type)) {
+            throw error(node.token, "Array index must be an integer");
         }
         if (index.constant && (*index.constant < 0 || *index.constant >= static_cast<long long>(base.arrayType->length))) {
             throw error(node.token, "Array index out of bounds");
+        }
+        const auto& indexType = TypeHandler::get(index.type);
+        std::string indexOperand = index.operand;
+        if (indexType.bits < 64) {
+            indexOperand = registerName();
+            std::string extension = "zext";
+            if (indexType.isSigned) {
+                extension = "sext";
+            }
+            output_ << "    " << indexOperand << " = " << extension << " " << indexType.llvm
+                    << " " << index.operand << " to i64\n";
         }
         if (!index.constant) {
             needsTrap_ = true;
@@ -1406,8 +1680,8 @@ private:
             std::string valid = registerName();
             std::string validBlock = blockName();
             std::string trapBlock = blockName();
-            output_ << "    " << nonnegative << " = icmp sge i32 " << index.operand << ", 0\n";
-            output_ << "    " << belowLength << " = icmp slt i32 " << index.operand << ", " << base.arrayType->length << "\n";
+            output_ << "    " << nonnegative << " = icmp sge i64 " << indexOperand << ", 0\n";
+            output_ << "    " << belowLength << " = icmp ult i64 " << indexOperand << ", " << base.arrayType->length << "\n";
             output_ << "    " << valid << " = and i1 " << nonnegative << ", " << belowLength << "\n";
             output_ << "    br i1 " << valid << ", label %" << validBlock << ", label %" << trapBlock << "\n";
             startBlock(trapBlock);
@@ -1416,7 +1690,7 @@ private:
         }
         std::string address = registerName();
         output_ << "    " << address << " = getelementptr " << llvmType(*base.arrayType)
-                << ", ptr " << base.operand << ", i32 0, i32 " << index.operand << "\n";
+                << ", ptr " << base.operand << ", i32 0, i64 " << indexOperand << "\n";
         return {base.arrayType->element, address, base.writable};
     }
     void initializeArray(const ASTNode& initializer, const TypeInfo& type, const std::string& address) {
@@ -1444,7 +1718,7 @@ private:
                 if (element.type == NodeType::ArrayInitializer) {
                     throw error(element.token, "Array initializer element type mismatch");
                 }
-                Value value = emitExpression(element);
+                Value value = emitExpression(element, valueType(*type.element));
                 if (value.type != valueType(*type.element)) {
                     throw error(element.token, "Array initializer element type mismatch");
                 }
@@ -1635,21 +1909,43 @@ private:
             if (node.children[0]->type == NodeType::ArrayInitializer) {
                 throw error(node.token, "Expected int initializer");
             }
-            Value value = emitExpression(*node.children[0]);
-            if (value.type != valueType(*node.declaredType)) {
+            bool previousFolding = foldingConstants_;
+            bool previousWide = wideConstants_;
+            if (node.constantVariable) {
+                foldingConstants_ = true;
+                wideConstants_ = true;
+            }
+            Value value = emitExpression(*node.children[0], node.declaredType->inferred ? std::nullopt : std::optional<ValueType>(valueType(*node.declaredType)));
+            foldingConstants_ = previousFolding;
+            wideConstants_ = previousWide;
+            if (node.constantVariable && !value.constant && !value.floatingConstant) {
+                throw error(node.token, "Const initializer must be a constant expression");
+            }
+            if (node.constantVariable && TypeHandler::integer(value.type) && !TypeHandler::fits(value.type, *value.constant)) {
+                throw error(node.token, "Integer constant out of range: " + value.constant->str() + " for " + std::string(TypeHandler::get(value.type).name));
+            }
+            ValueType declared = valueType(*node.declaredType);
+            if (node.declaredType->inferred) {
+                declared = value.type;
+            }
+            if (value.type != declared && canWiden(value.type, declared)) {
+                value = widen(std::move(value), declared, node.token);
+            }
+            if (value.type != declared) {
                 throw error(node.token, "Initializer type mismatch");
             }
             bool stored = node.mutableVariable || requiresAddress(&node);
             if (stored) {
                 std::string storage = registerName();
-                allocations_ << "    " << storage << " = alloca " << llvmType(*node.declaredType) << "\n";
-                output_ << "    store " << llvmType(*node.declaredType) << " " << value.operand << ", ptr " << storage << "\n";
+                allocations_ << "    " << storage << " = alloca " << scalarType(declared) << "\n";
+                output_ << "    store " << scalarType(declared) << " " << value.operand << ", ptr " << storage << "\n";
                 value.operand = std::move(storage);
             }
             if (node.mutableVariable) {
                 value.constant.reset();
+                value.floatingConstant.reset();
             }
-            Variable variable{std::move(value), node.mutableVariable, stored, &node, currentFunction_};
+            Variable variable{std::move(value), node.mutableVariable, stored, &node, currentFunction_, node.constantVariable};
             if (analysisPass_) {
                 variableMetadata_.insert_or_assign(&node, variable);
             }
@@ -1694,11 +1990,14 @@ private:
             if (assignment.text != "=") {
                 left = readVariable(variable);
             }
-            Value value = emitExpression(*node.children[1]);
+            Value value = emitExpression(*node.children[1], variable.value.type);
             if (left) {
                 Token operation = assignment;
                 operation.text.pop_back();
                 value = emitBinary(operation, *left, value);
+            }
+            if (value.type != variable.value.type && canWiden(value.type, variable.value.type)) {
+                value = widen(std::move(value), variable.value.type, node.token);
             }
             if (value.type != variable.value.type) {
                 throw error(node.token, "Assignment type mismatch");
@@ -1729,7 +2028,10 @@ private:
         else if (node.type == NodeType::Return) {
             Value value{ValueType::Void, ""};
             if (!node.children.empty()) {
-                value = emitExpression(*node.children[0]);
+                value = emitExpression(*node.children[0], values_.back().type);
+                if (values_.back().type && value.type != *values_.back().type && canWiden(value.type, *values_.back().type)) {
+                    value = widen(std::move(value), *values_.back().type, node.token);
+                }
                 if (value.type == ValueType::Void) {
                     throw error(node.token, "Void function cannot be used as a value");
                 }
@@ -1776,7 +2078,7 @@ private:
             throw error(node.token, "Invalid statement");
         }
     }
-    Value emitIf(const ASTNode& node, bool expression) {
+    Value emitIf(const ASTNode& node, bool expression, std::optional<ValueType> expected = std::nullopt) {
         Value condition = emitExpression(*node.children[0]);
         if (condition.type != ValueType::Bool) {
             throw error(node.token, "If condition must be bool");
@@ -1786,7 +2088,7 @@ private:
         std::string merge = blockName();
         output_ << "    br i1 " << condition.operand << ", label %" << yes << ", label %" << no << "\n";
         if (expression) {
-            values_.push_back({merge, std::nullopt, {}});
+            values_.push_back({merge, expected, {}});
         }
         bool wasUnreachable = unreachableEvaluation_;
         unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant == 0);
@@ -1821,12 +2123,7 @@ private:
             startBlock(merge);
             std::string result = registerName();
             output_ << "    " << result << " = phi ";
-            if (*scope.type == ValueType::Int) {
-                output_ << "i32 ";
-            }
-            else {
-                output_ << "i1 ";
-            }
+            output_ << scalarType(*scope.type) << " ";
             for (std::size_t i = 0; i < scope.incoming.size(); ++i) {
                 if (i != 0) {
                     output_ << ", ";
@@ -1844,7 +2141,74 @@ private:
         }
         return {ValueType::Int, "0"};
     }
-    Value emitExpression(const ASTNode& node) {
+    static std::string floatingOperand(double value, ValueType type) {
+        if (type == ValueType::Float) {
+            value = static_cast<double>(static_cast<float>(value));
+        }
+        std::ostringstream text;
+        text << "0x" << std::uppercase << std::hex << std::setfill('0') << std::setw(16)
+             << std::bit_cast<std::uint64_t>(value);
+        return text.str();
+    }
+    Value numericLiteral(const Token& token, std::optional<ValueType> expected, bool negative = false) {
+        bool fractional = token.type == Floating;
+        ValueType type = fractional ? ValueType::Double : ValueType::Int;
+        if (expected && (TypeHandler::integer(*expected) || TypeHandler::floating(*expected))) {
+            type = *expected;
+        }
+        if (fractional && !TypeHandler::floating(type)) {
+            throw error(token, "Floating literal requires a floating type");
+        }
+        if (TypeHandler::floating(type)) {
+            double value = 0;
+            auto parsed = std::from_chars(token.text.data(), token.text.data() + token.text.size(), value);
+            if (parsed.ec != std::errc{} || !std::isfinite(value)) {
+                throw error(token, "Floating literal out of range");
+            }
+            if (negative) {
+                value = -value;
+            }
+            if (type == ValueType::Float) {
+                float narrowed = static_cast<float>(value);
+                if (!std::isfinite(narrowed) || (narrowed == 0 && value != 0)) {
+                    throw error(token, "Floating literal out of range");
+                }
+                value = narrowed;
+            }
+            Value result{type, floatingOperand(value, type)};
+            result.floatingConstant = value;
+            return result;
+        }
+        BigInteger value(token.text);
+        if (negative) {
+            value = -value;
+        }
+        if (!wideConstants_ && !TypeHandler::fits(type, value)) {
+            throw error(token, "Integer literal out of range: " + value.str() + " for " + std::string(TypeHandler::get(type).name));
+        }
+        return {type, value.str(), value};
+    }
+    std::optional<ValueType> numericHint(const ASTNode& node) const {
+        if (node.type == NodeType::Identifier) {
+            auto binding = resolveName(node.token.text);
+            if (binding.kind == BindingKind::Variable) {
+                auto type = binding.variable->value.type;
+                if (TypeHandler::integer(type) || TypeHandler::floating(type) || type == ValueType::UniChar) {
+                    return type;
+                }
+            }
+        }
+        if (node.type == NodeType::BinaryExpression || node.type == NodeType::UnaryExpression) {
+            for (const auto& child : node.children) {
+                auto hint = numericHint(*child);
+                if (hint) {
+                    return hint;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+    Value emitExpression(const ASTNode& node, std::optional<ValueType> expected = std::nullopt) {
         if (node.type == NodeType::BooleanLiteral) {
             return {ValueType::Bool, node.token.text, node.token.text == "true"};
         }
@@ -1853,13 +2217,26 @@ private:
             std::vector<std::unique_ptr<ASTNode>> arguments;
             return emitFunctionCall(node, "@" + symbol.symbol, node.token, arguments, true);
         }
-        if (node.type == NodeType::IntegerLiteral) {
-            long long value = 0;
-            auto parsed = std::from_chars(node.token.text.data(), node.token.text.data() + node.token.text.size(), value);
-            if (parsed.ec != std::errc{} || value > 2147483648LL) {
-                throw error(node.token, "Integer literal out of range");
+        if (node.type == NodeType::IntegerLiteral || node.type == NodeType::FloatingLiteral) {
+            return numericLiteral(node.token, expected);
+        }
+        if (node.type == NodeType::CharacterLiteral) {
+            std::uint32_t code;
+            try {
+                code = decodeCharacter(node.token.text);
             }
-            return {ValueType::Int, node.token.text, value};
+            catch (const std::runtime_error& exception) {
+                throw error(node.token, exception.what());
+            }
+            ValueType type = ValueType::UniChar;
+            if (expected) {
+                type = *expected;
+            }
+            BigInteger value(static_cast<long long>(code));
+            if (type != ValueType::UniChar && (!TypeHandler::integer(type) || !TypeHandler::fits(type, value))) {
+                throw error(node.token, "Character literal out of range for expected type");
+            }
+            return {type, value.str(), value};
         }
         if (node.type == NodeType::Identifier) {
             Binding binding = resolveName(node.token.text);
@@ -1867,6 +2244,19 @@ private:
                 captureError(node.token);
             }
             if (binding.kind == BindingKind::Variable) {
+                if (foldingConstants_ && !binding.variable->compileTime) {
+                    throw error(node.token, "Constant expression requires a const variable");
+                }
+                if (foldingConstants_) {
+                    Value value = binding.variable->value;
+                    if (value.constant) {
+                        value.operand = value.constant->str();
+                    }
+                    else if (value.floatingConstant) {
+                        value.operand = floatingOperand(*value.floatingConstant, value.type);
+                    }
+                    return value;
+                }
                 Value value = readVariable(*binding.variable);
                 if (value.type == ValueType::Function) {
                     std::vector<std::unique_ptr<ASTNode>> arguments;
@@ -1892,10 +2282,14 @@ private:
             return {valueType(*element.type), result};
         }
         if (node.type == NodeType::IfExpression) {
-            return emitIf(node, true);
+            return emitIf(node, true, expected);
         }
         if (node.type == NodeType::ChainedComparison) {
-            Value left = emitExpression(*node.children[0]);
+            auto hint = numericHint(*node.children[0]);
+            if (!hint) {
+                hint = numericHint(*node.children[1]);
+            }
+            Value left = emitExpression(*node.children[0], hint);
             std::vector<std::string> falseBlocks;
             std::string merge;
             if (node.children.size() > 2) {
@@ -1908,7 +2302,11 @@ private:
                 if (knownFalse) {
                     unreachableEvaluation_ = true;
                 }
-                Value right = emitExpression(*node.children[i]);
+                std::optional<ValueType> expected;
+                if (TypeHandler::integer(left.type) || TypeHandler::floating(left.type) || left.type == ValueType::UniChar) {
+                    expected = left.type;
+                }
+                Value right = emitExpression(*node.children[i], expected);
                 unreachableEvaluation_ = wasUnreachable;
                 result = emitBinary(node.operators[i - 1], left, right);
                 if (result.constant && *result.constant == 0) {
@@ -1943,22 +2341,56 @@ private:
             return result;
         }
         if (node.type == NodeType::UnaryExpression) {
-            Value operand = emitExpression(*node.children[0]);
-            if (operand.type != ValueType::Int) {
-                throw error(node.token, "Unary minus requires int");
+            const auto& child = *node.children[0];
+            if (child.type == NodeType::IntegerLiteral || child.type == NodeType::FloatingLiteral) {
+                return numericLiteral(child.token, expected, true);
+            }
+            Value operand = emitExpression(child, expected);
+            if (!TypeHandler::integer(operand.type) && !TypeHandler::floating(operand.type)) {
+                throw error(node.token, "Unary minus requires a numeric operand");
+            }
+            if (operand.constant) {
+                BigInteger value = -*operand.constant;
+                if (!wideConstants_ && !TypeHandler::fits(operand.type, value)) {
+                    throw error(node.token, "Integer overflow");
+                }
+                if (foldingConstants_) {
+                    return {operand.type, value.str(), value};
+                }
+            }
+            if (TypeHandler::integer(operand.type) && !operand.constant) {
+                return checkedArithmetic(node.token, "sub", {operand.type, "0", BigInteger(0)}, operand);
+            }
+            if (foldingConstants_ && operand.floatingConstant) {
+                double value = -*operand.floatingConstant;
+                Value result{operand.type, floatingOperand(value, operand.type)};
+                result.floatingConstant = value;
+                return result;
             }
             std::string result = registerName();
-            output_ << "    " << result << " = sub i32 0, " << operand.operand << "\n";
-            std::optional<long long> constant;
-            if (operand.constant && *operand.constant <= 2147483648LL && *operand.constant >= -2147483647LL) {
+            if (TypeHandler::floating(operand.type)) {
+                output_ << "    " << result << " = fneg " << scalarType(operand.type) << " " << operand.operand << "\n";
+            }
+            else {
+                output_ << "    " << result << " = sub " << scalarType(operand.type) << " 0, " << operand.operand << "\n";
+            }
+            std::optional<BigInteger> constant;
+            if (operand.constant) {
                 constant = -*operand.constant;
             }
-            return {ValueType::Int, result, constant};
+            return {operand.type, result, constant};
         }
         if (node.type != NodeType::BinaryExpression) {
             throw error(node.token, "Invalid expression");
         }
-        Value left = emitExpression(*node.children[0]);
+        auto hint = expected;
+        if (!hint) {
+            hint = numericHint(*node.children[0]);
+        }
+        if (!hint) {
+            hint = numericHint(*node.children[1]);
+        }
+        Value left = emitExpression(*node.children[0], hint);
         if (node.token.text == "&&") {
             if (left.type != ValueType::Bool) {
                 throw error(node.token, "Expected bool operand");
@@ -1982,93 +2414,260 @@ private:
             output_ << "    " << result << " = phi i1 [ false, %" << from << " ], [ " << right.operand << ", %" << last << " ]\n";
             return {ValueType::Bool, result};
         }
-        Value right = emitExpression(*node.children[1]);
+        Value right = emitExpression(*node.children[1], hint);
         return emitBinary(node.token, left, right);
     }
-    Value emitBinary(const Token& token, const Value& left, const Value& right) {
+    Value checkedArithmetic(const Token& token, const std::string& operation, const Value& left, const Value& right) {
+        const auto& type = TypeHandler::get(left.type);
+        std::string prefix = "u";
+        if (type.isSigned) {
+            prefix = "s";
+        }
+        std::string intrinsic = "llvm." + prefix + operation + ".with.overflow." + std::string(type.llvm);
+        intrinsics_.insert(intrinsic + "|" + std::string(type.llvm));
+        needsTrap_ = true;
+        std::string pair = registerName();
+        std::string result = registerName();
+        std::string overflow = registerName();
+        std::string trap = blockName();
+        std::string valid = blockName();
+        output_ << "    " << pair << " = call { " << type.llvm << ", i1 } @" << intrinsic
+                << "(" << type.llvm << " " << left.operand << ", " << type.llvm << " " << right.operand << ")\n";
+        output_ << "    " << result << " = extractvalue { " << type.llvm << ", i1 } " << pair << ", 0\n";
+        output_ << "    " << overflow << " = extractvalue { " << type.llvm << ", i1 } " << pair << ", 1\n";
+        output_ << "    br i1 " << overflow << ", label %" << trap << ", label %" << valid << "\n";
+        startBlock(trap);
+        output_ << "    call void @llvm.trap()\n    unreachable\n";
+        startBlock(valid);
+        return {left.type, result};
+    }
+
+    bool canWiden(ValueType from, ValueType to) const {
+        if (from == to) {
+            return true;
+        }
+        if (TypeHandler::floating(from) && TypeHandler::floating(to)) {
+            return from == ValueType::Float && to == ValueType::Double;
+        }
+        if (!TypeHandler::integer(from) || !TypeHandler::integer(to)) {
+            return false;
+        }
+        const auto& source = TypeHandler::get(from);
+        const auto& target = TypeHandler::get(to);
+        return source.bits < target.bits && (source.isSigned == target.isSigned || target.isSigned);
+    }
+    Value widen(Value value, ValueType target, const Token& token) {
+        if (value.type == target) {
+            return value;
+        }
+        if (!canWiden(value.type, target)) {
+            throw error(token, "Numeric type mismatch");
+        }
+        std::string instruction;
+        if (TypeHandler::floating(value.type)) {
+            instruction = "fpext";
+        }
+        else if (TypeHandler::get(value.type).isSigned) {
+            instruction = "sext";
+        }
+        else {
+            instruction = "zext";
+        }
+        if (foldingConstants_) {
+            if (value.floatingConstant) {
+                value.operand = floatingOperand(*value.floatingConstant, target);
+            }
+        }
+        else {
+            std::string result = registerName();
+            output_ << "    " << result << " = " << instruction << " " << scalarType(value.type) << " "
+                    << value.operand << " to " << scalarType(target) << "\n";
+            value.operand = std::move(result);
+        }
+        value.type = target;
+        return value;
+    }
+    Value emitBinary(const Token& token, Value left, Value right) {
         const std::string& op = token.text;
+        if (left.type != right.type) {
+            if (canWiden(left.type, right.type)) {
+                left = widen(std::move(left), right.type, token);
+            }
+            else if (canWiden(right.type, left.type)) {
+                right = widen(std::move(right), left.type, token);
+            }
+        }
         bool comparison = op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
-        if (left.type == ValueType::Array || right.type == ValueType::Array ||
-            left.type == ValueType::Void || right.type == ValueType::Void ||
-            left.type == ValueType::Function || right.type == ValueType::Function ||
-            left.type != right.type || (!comparison && left.type != ValueType::Int)) {
+        bool integer = TypeHandler::integer(left.type);
+        bool floating = TypeHandler::floating(left.type);
+        bool equalityType = (left.type == ValueType::Bool || left.type == ValueType::UniChar) && (op == "==" || op == "!=");
+        if (left.type != right.type || (!integer && !floating && !equalityType)) {
             throw error(token, "Operand type mismatch");
         }
-        if (comparison && left.type != ValueType::Int && op != "==" && op != "!=") {
-            throw error(token, "Ordered comparison requires int");
+        if (op == "`") {
+            if (!integer) {
+                throw error(token, "Integer exponentiation requires integers");
+            }
+            if (left.constant && right.constant) {
+                BigInteger value = BigInteger::power(*left.constant, *right.constant);
+                if (!wideConstants_ && !TypeHandler::fits(left.type, value) && !unreachableEvaluation_) {
+                    throw error(token, "Integer overflow");
+                }
+                return {left.type, value.str(), value};
+            }
+            throw error(token, "Integer exponentiation requires constant operands");
         }
-        if (op == "/" || op == "%") {
-            if (!unreachableEvaluation_ && right.constant && *right.constant == 0) {
-                throw error(token, "Division by zero");
+        std::optional<BigInteger> constant;
+        std::optional<double> floatingConstant;
+        if (left.constant && right.constant) {
+            const auto& a = *left.constant;
+            const auto& b = *right.constant;
+            if (comparison) {
+                if (op == "==") { constant = a == b; }
+                else if (op == "!=") { constant = a != b; }
+                else if (op == "<") { constant = a < b; }
+                else if (op == ">") { constant = a > b; }
+                else if (op == "<=") { constant = a <= b; }
+                else if (op == ">=") { constant = a >= b; }
             }
-            if (!unreachableEvaluation_ && left.constant && right.constant && *left.constant == -2147483648LL && *right.constant == -1) {
-                throw error(token, "Signed division overflow");
+            else {
+                bool valid = true;
+                if (op == "+") { constant = a + b; }
+                else if (op == "-") { constant = a - b; }
+                else if (op == "*") { constant = a * b; }
+                else if (op == "/" || op == "%") {
+                    if (b == 0) {
+                        if (!unreachableEvaluation_) {
+                            throw error(token, "Division by zero");
+                        }
+                        valid = false;
+                    }
+                    else if (op == "/") { constant = a / b; }
+                    else { constant = a % b; }
+                }
+                else { valid = false; }
+                if (valid && constant && !wideConstants_ && !TypeHandler::fits(left.type, *constant)) {
+                    if (!unreachableEvaluation_) {
+                        throw error(token, "Integer overflow");
+                    }
+                    constant.reset();
+                }
             }
+        }
+        if (left.floatingConstant && right.floatingConstant) {
+            double a = *left.floatingConstant;
+            double b = *right.floatingConstant;
+            if (comparison) {
+                if (op == "==") { constant = a == b; }
+                else if (op == "!=") { constant = a != b; }
+                else if (op == "<") { constant = a < b; }
+                else if (op == ">") { constant = a > b; }
+                else if (op == "<=") { constant = a <= b; }
+                else if (op == ">=") { constant = a >= b; }
+            }
+            else {
+                if (op == "+") { floatingConstant = a + b; }
+                else if (op == "-") { floatingConstant = a - b; }
+                else if (op == "*") { floatingConstant = a * b; }
+                else if (op == "/") { floatingConstant = a / b; }
+                else if (op == "%") { floatingConstant = std::fmod(a, b); }
+                if (floatingConstant && left.type == ValueType::Float) {
+                    floatingConstant = static_cast<float>(*floatingConstant);
+                }
+                if (floatingConstant && !std::isfinite(*floatingConstant)) {
+                    throw error(token, "Floating point overflow");
+                }
+            }
+        }
+        if (foldingConstants_) {
+            if (constant) {
+                if (comparison) {
+                    return {ValueType::Bool, constant->str(), constant};
+                }
+                return {left.type, constant->str(), constant};
+            }
+            if (floatingConstant) {
+                Value result{left.type, floatingOperand(*floatingConstant, left.type)};
+                result.floatingConstant = floatingConstant;
+                return result;
+            }
+            throw error(token, "Expected constant expression");
+        }
+        std::string irType = scalarType(left.type);
+        if (integer && !comparison && (op == "+" || op == "-" || op == "*") && !constant) {
+            std::string operation = "add";
+            if (op == "-") { operation = "sub"; }
+            else if (op == "*") { operation = "mul"; }
+            return checkedArithmetic(token, operation, left, right);
+        }
+        if (integer && (op == "/" || op == "%")) {
+            const auto& type = TypeHandler::get(left.type);
             needsTrap_ = true;
             std::string zero = registerName();
-            std::string minimum = registerName();
-            std::string negativeOne = registerName();
-            std::string overflow = registerName();
-            std::string invalid = registerName();
+            output_ << "    " << zero << " = icmp eq " << irType << " " << right.operand << ", 0\n";
+            std::string invalid = zero;
+            if (type.isSigned) {
+                BigInteger minimum = -BigInteger::power(2, static_cast<long long>(type.bits) - 1);
+                std::string low = registerName();
+                std::string negative = registerName();
+                std::string overflow = registerName();
+                invalid = registerName();
+                output_ << "    " << low << " = icmp eq " << irType << " " << left.operand << ", " << minimum.str() << "\n";
+                output_ << "    " << negative << " = icmp eq " << irType << " " << right.operand << ", -1\n";
+                output_ << "    " << overflow << " = and i1 " << low << ", " << negative << "\n";
+                output_ << "    " << invalid << " = or i1 " << zero << ", " << overflow << "\n";
+            }
             std::string trap = blockName();
             std::string valid = blockName();
-            output_ << "    " << zero << " = icmp eq i32 " << right.operand << ", 0\n";
-            output_ << "    " << minimum << " = icmp eq i32 " << left.operand << ", -2147483648\n";
-            output_ << "    " << negativeOne << " = icmp eq i32 " << right.operand << ", -1\n";
-            output_ << "    " << overflow << " = and i1 " << minimum << ", " << negativeOne << "\n";
-            output_ << "    " << invalid << " = or i1 " << zero << ", " << overflow << "\n";
             output_ << "    br i1 " << invalid << ", label %" << trap << ", label %" << valid << "\n";
             startBlock(trap);
             output_ << "    call void @llvm.trap()\n    unreachable\n";
             startBlock(valid);
         }
         std::string instruction;
-        if (op == "+") { instruction = "add"; }
-        else if (op == "-") { instruction = "sub"; }
-        else if (op == "*") { instruction = "mul"; }
-        else if (op == "/") { instruction = "sdiv"; }
-        else if (op == "%") { instruction = "srem"; }
-        else if (op == "==") { instruction = "icmp eq"; }
-        else if (op == "!=") { instruction = "icmp ne"; }
-        else if (op == "<") { instruction = "icmp slt"; }
-        else if (op == ">") { instruction = "icmp sgt"; }
-        else if (op == "<=") { instruction = "icmp sle"; }
-        else if (op == ">=") { instruction = "icmp sge"; }
-        else { throw error(token, "Invalid binary operator"); }
-        std::string result = registerName();
-        output_ << "    " << result << " = " << instruction;
-        if (left.type == ValueType::Int) { output_ << " i32 "; }
-        else { output_ << " i1 "; }
-        output_ << left.operand << ", " << right.operand << "\n";
         if (comparison) {
-            std::optional<long long> constant;
-            if (left.constant && right.constant) {
-                if (op == "==") { constant = *left.constant == *right.constant; }
-                else if (op == "!=") { constant = *left.constant != *right.constant; }
-                else if (op == "<") { constant = *left.constant < *right.constant; }
-                else if (op == ">") { constant = *left.constant > *right.constant; }
-                else if (op == "<=") { constant = *left.constant <= *right.constant; }
-                else if (op == ">=") { constant = *left.constant >= *right.constant; }
+            std::string predicate;
+            if (op == "==") { predicate = "eq"; }
+            else if (op == "!=") { predicate = "ne"; }
+            else if (op == "<") { predicate = "lt"; }
+            else if (op == ">") { predicate = "gt"; }
+            else if (op == "<=") { predicate = "le"; }
+            else if (op == ">=") { predicate = "ge"; }
+            if (floating) {
+                instruction = "fcmp ";
+                if (op == "!=") { instruction += "u"; }
+                else { instruction += "o"; }
+                instruction += predicate;
             }
-            return {ValueType::Bool, result, constant};
-        }
-        std::optional<long long> constant;
-        if (left.constant && right.constant) {
-            long long value = 0;
-            bool known = true;
-            if (op == "+") { value = *left.constant + *right.constant; }
-            else if (op == "-") { value = *left.constant - *right.constant; }
-            else if (op == "*") { value = *left.constant * *right.constant; }
-            else if ((op == "/" || op == "%") && (*right.constant == 0 ||
-                     (*left.constant == -2147483648LL && *right.constant == -1))) { known = false; }
-            else if (op == "/") { value = *left.constant / *right.constant; }
-            else if (op == "%") { value = *left.constant % *right.constant; }
-            else { known = false; }
-            if (known && value >= std::numeric_limits<int>::min() && value <= std::numeric_limits<int>::max()) {
-                constant = value;
+            else {
+                instruction = "icmp ";
+                if (op != "==" && op != "!=") {
+                    if (TypeHandler::get(left.type).isSigned) { instruction += "s"; }
+                    else { instruction += "u"; }
+                }
+                instruction += predicate;
             }
         }
-        return {ValueType::Int, result, constant};
+        else {
+            if (op == "+") { instruction = "add"; }
+            else if (op == "-") { instruction = "sub"; }
+            else if (op == "*") { instruction = "mul"; }
+            else if (op == "/") { instruction = "div"; }
+            else if (op == "%") { instruction = "rem"; }
+            else { throw error(token, "Invalid binary operator"); }
+            if (floating) {
+                instruction = "f" + instruction;
+            }
+            else if (op == "/" || op == "%") {
+                if (TypeHandler::get(left.type).isSigned) { instruction = "s" + instruction; }
+                else { instruction = "u" + instruction; }
+            }
+        }
+        std::string result = registerName();
+        output_ << "    " << result << " = " << instruction << " " << irType << " " << left.operand << ", " << right.operand << "\n";
+        Value value{comparison ? ValueType::Bool : left.type, result, constant};
+        value.floatingConstant = floatingConstant;
+        return value;
     }
 };
 

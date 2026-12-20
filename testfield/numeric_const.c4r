@@ -1,0 +1,7 @@
+const int x = 2`31 - 1;
+const uint64 y = 2`64 - 1;
+const int8 z = -128;
+if (x == 2147483647 && y == 18446744073709551615 && z == -128) {
+    return 42;
+}
+return 0;
