@@ -5,7 +5,7 @@
             "name": "Windows",
             "includePath": [
                 "${workspaceFolder}/compiler/source",
-                "${workspaceFolder}/compiler/LLVM/include"
+                // "${workspaceFolder}/compiler/LLVM/include"
             ],
             "defines": [],
             "compilerPath": "cl.exe",
