@@ -1,0 +1,23 @@
+mut int value = 40;
+mut (mut int)* global = &value;
+var readonly = &value;
+Array<int*, 2> refs = {&value, nullptr};
+
+struct Point {
+    mut int x = 0;
+}
+
+mut Point point {};
+(mut int)* member = &point.x;
+
+int main() {
+    if (global != nullptr && readonly != nullptr && member != nullptr) {
+        *member = (*readonly & 40) + 2;
+        *global = *member;
+        if (refs[0] == nullptr) {
+            return 0;
+        }
+        return value;
+    }
+    return 0;
+}

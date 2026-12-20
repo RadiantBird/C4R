@@ -12,7 +12,7 @@
 namespace c4r {
 
 enum class ScalarKind {
-    Int32, Int = Int32, Int8, Int16, Int64, UInt8, UInt16, UInt32, UInt64, Float, Double, Bool, UniChar, Void, Array, Function, Object, Enum
+    Int32, Int = Int32, Int8, Int16, Int64, UInt8, UInt16, UInt32, UInt64, Float, Double, Bool, UniChar, Void, Array, Function, Object, Enum, Pointer, Null
 };
 
 struct TypeInfo;
@@ -29,6 +29,7 @@ struct ScalarType {
 
 class TypeHandler {
 public:
+    static constexpr unsigned pointerBits = 64;
     static std::string identity(const TypeInfo& type);
     static bool equal(const TypeInfo& left, const TypeInfo& right);
 
@@ -71,7 +72,12 @@ private:
 };
 
 struct TypeInfo {
+    TypeInfo() = default;
+    TypeInfo(std::shared_ptr<TypeInfo> elementType, std::size_t count) : element(std::move(elementType)), length(count) {}
     std::shared_ptr<TypeInfo> element;
+    std::shared_ptr<TypeInfo> pointee;
+    bool pointeeMutable = false;
+    bool qualifiedMutable = false;
     std::size_t length = 0;
     bool isVoid = false;
     bool isFunction = false;

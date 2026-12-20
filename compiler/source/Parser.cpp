@@ -28,9 +28,20 @@ Parser::Parser(std::vector<Token> tokens) : tokens_(std::move(tokens)) {
 std::unique_ptr<ASTNode> Parser::parse() {
     auto program = makeNode(NodeType::Program, current());
     while (current().type != EndOfFile) {
-        program->children.push_back(parseNamespaceMember());
+        appendNode(*program, parseNamespaceMember());
     }
     return program;
+}
+
+void Parser::appendNode(ASTNode& parent, std::unique_ptr<ASTNode> node) {
+    if (!node) { return; }
+    if (node->type == NodeType::DeclarationGroup) {
+        for (auto& child : node->children) {
+            child->access = node->access;
+            parent.children.push_back(std::move(child));
+        }
+    }
+    else { parent.children.push_back(std::move(node)); }
 }
 
 const Token& Parser::current() const { return tokens_[position_]; }
@@ -78,7 +89,7 @@ std::unique_ptr<ASTNode> Parser::parseNamespace() {
     while (current().type != EndOfFile && current().text != "}") {
         auto member = parseScopedMember(access, nullptr);
         if (member) {
-            node->children.push_back(std::move(member));
+            appendNode(*node, std::move(member));
         }
     }
     Token close = consume(Punctuation, "}", "Expected '}'");
@@ -189,7 +200,7 @@ std::unique_ptr<ASTNode> Parser::parseTypeDefinition() {
     while (current().type != EndOfFile && current().text != "}") {
         auto member = parseScopedMember(access, &name);
         if (member) {
-            node->children.push_back(std::move(member));
+            appendNode(*node, std::move(member));
         }
     }
     consume(Punctuation, "}", "Expected '}'");
@@ -324,6 +335,55 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
     if (current().type == Punctuation && current().text == "{") {
         return parseBlock();
     }
+    bool pointerDeclaration = false;
+    std::size_t typeEnd = position_;
+    while (typeEnd + 2 < tokens_.size() && tokens_[typeEnd + 1].type == ScopeResolution) { typeEnd += 2; }
+    if (typeEnd != position_ && tokens_[typeEnd + 1].text == "*" &&
+        std::find(declaredTypeNames_.begin(), declaredTypeNames_.end(), tokens_[typeEnd].text) != declaredTypeNames_.end()) {
+        std::size_t end = typeEnd + 1;
+        while (tokens_[end].text == "*") { ++end; }
+        pointerDeclaration = tokens_[end].type == Identifier;
+    }
+    if ((TypeHandler::find(current().text) || current().text == "Array" ||
+         std::find(declaredTypeNames_.begin(), declaredTypeNames_.end(), current().text) != declaredTypeNames_.end() ||
+         std::find(typeNames_.begin(), typeNames_.end(), current().text) != typeNames_.end()) &&
+        tokens_[position_ + 1].text == "*") {
+        std::size_t end = position_ + 1;
+        while (tokens_[end].text == "*") { ++end; }
+        pointerDeclaration = tokens_[end].type == Identifier;
+    }
+    if (!pointerDeclaration && current().type == Identifier && tokens_[position_ + 1].text == "*") {
+        std::size_t end = position_ + 1;
+        while (tokens_[end].text == "*") { ++end; }
+        if (tokens_[end].type == Identifier && tokens_[end + 1].text == "<") {
+            std::size_t close = end + 2;
+            while (close < tokens_.size() && tokens_[close].text != ">" && tokens_[close].text != ";") { ++close; }
+            if (close + 1 < tokens_.size() && tokens_[close].text == ">" && tokens_[close + 1].text == "(") {
+                pointerDeclaration = true;
+            }
+        }
+    }
+    if (pointerDeclaration || (current().text == "(" && tokens_[position_ + 1].text == "mut")) {
+        return parseDeclaration();
+    }
+    if (current().text == "*" || current().text == "ack") {
+        std::size_t start = position_;
+        auto target = parseUnary();
+        if (current().text == "=" || current().text == "+=" || current().text == "-=" ||
+            current().text == "*=" || current().text == "/=" || current().text == "%=") {
+            auto node = makeNode(NodeType::Assignment, target->token);
+            node->operators.push_back(tokens_[position_++]);
+            node->children.push_back(std::move(target));
+            node->children.push_back(parseExpression());
+            consume(Punctuation, ";", "Expected ';'");
+            return node;
+        }
+        position_ = start;
+        auto node = makeNode(NodeType::ExpressionStatement, current());
+        node->children.push_back(parseExpression());
+        consume(Punctuation, ";", "Expected ';'");
+        return node;
+    }
     std::size_t afterName = position_ + 1;
     while (afterName + 1 < tokens_.size() && tokens_[afterName].type == ScopeResolution &&
            tokens_[afterName + 1].type == Identifier) {
@@ -362,7 +422,7 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
 std::unique_ptr<ASTNode> Parser::parseBlock() {
     auto node = makeNode(NodeType::Block, consume(Punctuation, "{", "Expected '{'"));
     while (current().type != EndOfFile && current().text != "}") {
-        node->children.push_back(parseStatement());
+        appendNode(*node, parseStatement());
     }
     consume(Punctuation, "}", "Expected '}'");
     return node;
@@ -450,6 +510,25 @@ std::unique_ptr<ASTNode> Parser::parseDeclaration(bool field) {
         declaration->children.push_back(parseExpression());
         }
     }
+    if (current().text == ",") {
+        auto group = makeNode(NodeType::DeclarationGroup, name);
+        auto sharedType = declaration->declaredType;
+        group->children.push_back(std::move(declaration));
+        while (current().text == ",") {
+            ++position_;
+            Token next = consume(Identifier, "", "Expected identifier");
+            auto item = makeNode(NodeType::VariableDeclaration, next);
+            item->mutableVariable = isMutable;
+            item->constantVariable = isConstant;
+            item->declaredType = sharedType;
+            consume(Operator, "=", "Expected '='");
+            if (current().text == "{") { item->children.push_back(parseInitializer()); }
+            else { item->children.push_back(parseExpression()); }
+            group->children.push_back(std::move(item));
+        }
+        consume(Punctuation, ";", "Expected ';'");
+        return group;
+    }
     consume(Punctuation, ";", "Expected ';'");
     return declaration;
 }
@@ -504,6 +583,28 @@ std::unique_ptr<ASTNode> Parser::parseFunction(std::shared_ptr<TypeInfo> type, c
 }
 
 std::shared_ptr<TypeInfo> Parser::parseType() {
+    auto type = parseTypeAtom();
+    while (current().text == "*") {
+        ++position_;
+        auto pointer = std::make_shared<TypeInfo>();
+        pointer->pointeeMutable = type->qualifiedMutable;
+        type->qualifiedMutable = false;
+        pointer->pointee = std::move(type);
+        type = std::move(pointer);
+    }
+    return type;
+}
+
+std::shared_ptr<TypeInfo> Parser::parseTypeAtom() {
+    if (current().text == "(") {
+        ++position_;
+        bool mutableType = false;
+        if (current().text == "mut") { ++position_; mutableType = true; }
+        auto type = parseType();
+        consume(Punctuation, ")", "Expected ')'");
+        type->qualifiedMutable = mutableType;
+        return type;
+    }
     if (current().type == Keyword && current().text == "void") {
         ++position_;
         auto type = std::make_shared<TypeInfo>();
@@ -579,7 +680,17 @@ std::unique_ptr<ASTNode> Parser::parseInitializer() {
 }
 
 std::unique_ptr<ASTNode> Parser::parseIndexes(std::unique_ptr<ASTNode> base) {
-    while (current().text == "[" || current().text == ".") {
+    while (current().text == "[" || current().text == "." || current().text == "->") {
+        if (current().text == "->") {
+            Token op = tokens_[position_++];
+            op.text = "*";
+            auto dereference = makeNode(NodeType::UnaryExpression, op);
+            dereference->children.push_back(std::move(base));
+            auto member = makeNode(NodeType::MemberAccess, consume(Identifier, "", "Expected member name"));
+            member->children.push_back(std::move(dereference));
+            base = parseCall(std::move(member));
+            continue;
+        }
         if (current().text == ".") {
             ++position_;
             auto member = makeNode(NodeType::MemberAccess, consume(Identifier, "", "Expected member name"));
@@ -644,8 +755,19 @@ std::unique_ptr<ASTNode> Parser::parseCall(std::unique_ptr<ASTNode> base) {
 }
 
 std::unique_ptr<ASTNode> Parser::parseExpression() {
-    auto left = parseComparison();
+    auto left = parseBitAnd();
     while (current().text == "&&") {
+        auto expression = makeNode(NodeType::BinaryExpression, tokens_[position_++]);
+        expression->children.push_back(std::move(left));
+        expression->children.push_back(parseBitAnd());
+        left = std::move(expression);
+    }
+    return left;
+}
+
+std::unique_ptr<ASTNode> Parser::parseBitAnd() {
+    auto left = parseComparison();
+    while (current().text == "&") {
         auto expression = makeNode(NodeType::BinaryExpression, tokens_[position_++]);
         expression->children.push_back(std::move(left));
         expression->children.push_back(parseComparison());
@@ -698,7 +820,8 @@ std::unique_ptr<ASTNode> Parser::parseTerm() {
 }
 
 std::unique_ptr<ASTNode> Parser::parseUnary() {
-    if (current().type == Operator && current().text == "-") {
+    if ((current().type == Operator && (current().text == "-" || current().text == "*" || current().text == "&")) ||
+        current().text == "ack") {
         auto node = makeNode(NodeType::UnaryExpression, tokens_[position_++]);
         node->children.push_back(parseUnary());
         return node;
@@ -714,6 +837,9 @@ std::unique_ptr<ASTNode> Parser::parseUnary() {
 }
 
 std::unique_ptr<ASTNode> Parser::parsePrimary() {
+    if (current().text == "nullptr") {
+        return makeNode(NodeType::NullLiteral, tokens_[position_++]);
+    }
     if (current().text == "true" || current().text == "false") {
         return makeNode(NodeType::BooleanLiteral, tokens_[position_++]);
     }

@@ -1,0 +1,15 @@
+int* identity(int* p) {
+    return p;
+}
+
+int main() {
+    mut int* p = nullptr;
+    {
+        int x = 42;
+        p = identity(&x);
+    }
+    if (p != nullptr) {
+        return *p;
+    }
+    return 0;
+}

@@ -1,0 +1,4 @@
+int read(int* p) {
+    int* q = ack p;
+    return *q;
+}

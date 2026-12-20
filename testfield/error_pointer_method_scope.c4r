@@ -1,0 +1,18 @@
+struct Point {
+    int x = 42;
+    int* address() {
+        return &x;
+    }
+}
+
+int main() {
+    mut int* p = nullptr;
+    {
+        Point point {};
+        p = point.address();
+    }
+    if (p != nullptr) {
+        return *p;
+    }
+    return 0;
+}

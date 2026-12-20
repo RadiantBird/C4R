@@ -1,0 +1,4 @@
+int* invalid() {
+    Array<int, 2> values = {10, 42};
+    return &values[1];
+}

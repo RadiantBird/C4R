@@ -1,0 +1,12 @@
+T* identity<T>(T* value) {
+    return value;
+}
+
+int main() {
+    int x = 42;
+    int* p = identity(&x);
+    if (p != nullptr) {
+        return *p;
+    }
+    return 0;
+}

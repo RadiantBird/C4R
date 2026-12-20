@@ -20,7 +20,26 @@
 
 namespace c4r {
 
+static BigInteger bitwiseAnd(const BigInteger& left, const BigInteger& right, const ScalarType& type) {
+    BigInteger modulus = BigInteger::power(2, type.bits);
+    BigInteger a = left;
+    BigInteger b = right;
+    if (a < 0) { a = a + modulus; }
+    if (b < 0) { b = b + modulus; }
+    BigInteger result = 0;
+    BigInteger place = 1;
+    for (unsigned i = 0; i < type.bits; ++i) {
+        if (a % 2 != 0 && b % 2 != 0) { result = result + place; }
+        a = a / 2;
+        b = b / 2;
+        place = place * 2;
+    }
+    if (type.isSigned && result >= modulus / 2) { result = result - modulus; }
+    return result;
+}
+
 std::string Assembler::assemble(const ASTNode& program) {
+    addressTaken_.clear();
     instances_.clear();
     mutatingMethods_.clear();
     methodCalls_.clear();
@@ -73,7 +92,8 @@ std::string Assembler::assemblePass(const ASTNode& program) {
     validateTypes(program, {});
     prepareEnums();
     prepareMethods();
-    std::string ir;
+    std::string ir = "target datalayout = \"e-p:" + std::to_string(TypeHandler::pointerBits) + ":" +
+        std::to_string(TypeHandler::pointerBits) + "\"\n";
     for (const ASTNode* type : typeDeclarations_) {
         if (type->type != NodeType::EnumDefinition) {
             ir += "%c4r.type." + irNames_.at(type) + " = type { ";
@@ -246,6 +266,7 @@ void Assembler::registerType(const ASTNode& node, NamespaceScope& scope) {
 
 void Assembler::resolveType(Type type, NamespaceScope& scope, const std::unordered_set<std::string>& parameters, const Token& token) {
     if (!type) { return; }
+    if (type->pointee) { resolveType(type->pointee, scope, parameters, token); return; }
     if (type->element) {
         resolveType(type->element, scope, parameters, token);
         return;
@@ -476,7 +497,7 @@ Assembler::ElementAddress Assembler::fieldAddress(const Value& object, const Tok
         object.operand == selfAddress_ && !initializedFields_.contains(field)) {
         writable = true;
     }
-    return {field->declaredType, address, writable, field};
+    return {field->declaredType, address, writable, field, object.origin, nullptr, object.lifetime};
 }
 
 Assembler::Value Assembler::readField(const ElementAddress& field) {
@@ -485,7 +506,9 @@ Assembler::Value Assembler::readField(const ElementAddress& field) {
         throw error(field.field->token, "Field is not initialized");
     }
     Value value{valueType(*field.type), field.address};
-    if (field.type->element || field.type->declaration) { value.arrayType = field.type; }
+    if (field.type->element || field.type->declaration || field.type->pointee) { value.arrayType = field.type; }
+    if (value.type == ValueType::Object || value.type == ValueType::Array) { value.origin = field.origin; }
+    value.lifetime = field.lifetime;
     value.writable = field.writable;
     if (value.type == ValueType::Object || value.type == ValueType::Array) { return value; }
     std::string result = registerName();
@@ -680,6 +703,7 @@ Assembler::Value Assembler::construct(const Type& type, const Token& token,
         Value result{ValueType::Object, target};
         result.arrayType = type;
         result.temporary = temporary;
+        if (temporary) { result.origin = Origin::Local; }
         if (temporary && needsDestruction(*type)) { temporaries_.push_back(result); }
         constructionTarget_ = previousTarget;
         return result;
@@ -749,11 +773,13 @@ Assembler::Value Assembler::construct(const Type& type, const Token& token,
             }
             else { parameters += ", " + llvmType(formal) + " " + values[i].operand; }
         }
+        invalidatePointerFacts();
         output_ << "    call void @" << methodSymbols_.at(selected) << "(" << parameters << ")\n";
     }
     Value result{ValueType::Object, target};
     result.arrayType = type;
     result.temporary = temporary;
+    if (temporary) { result.origin = Origin::Local; }
     if (temporary && needsDestruction(*type)) {
         temporaries_.push_back(result);
     }
@@ -762,9 +788,8 @@ Assembler::Value Assembler::construct(const Type& type, const Token& token,
 }
 
 void Assembler::validateType(Type type, const std::unordered_set<std::string>& names, const Token& token) {
-    while (type && type->element) {
-        type = type->element;
-    }
+    if (type && type->element) { validateType(type->element, names, token); return; }
+    if (type && type->pointee) { validateType(type->pointee, names, token); return; }
     if (type && !type->parameterName.empty() && !names.contains(type->parameterName)) {
         throw error(token, "Undefined type parameter '" + type->parameterName + "'");
     }
@@ -787,6 +812,12 @@ void Assembler::validateTypes(const ASTNode& node, std::unordered_set<std::strin
 Assembler::Type Assembler::substitute(const Type& type, const Substitutions& bindings) {
     if (!type) {
         return {};
+    }
+    if (type->pointee) {
+        auto result = std::make_shared<TypeInfo>();
+        result->pointee = substitute(type->pointee, bindings);
+        result->pointeeMutable = type->pointeeMutable;
+        return result;
     }
     if (type->element) {
         return std::make_shared<TypeInfo>(substitute(type->element, bindings), type->length);
@@ -838,6 +869,9 @@ void Assembler::inferType(const TypeInfo& formal, const Type& actual, Substituti
     if (formal.element && actual->element && formal.length == actual->length) {
         inferType(*formal.element, actual->element, bindings, token);
     }
+    else if (formal.pointee && actual->pointee && formal.pointeeMutable == actual->pointeeMutable) {
+        inferType(*formal.pointee, actual->pointee, bindings, token);
+    }
     else if (!TypeHandler::equal(formal, *actual)) {
         throw error(token, "Function argument type mismatch");
     }
@@ -857,6 +891,7 @@ Assembler::FunctionSymbol Assembler::instantiate(const ASTNode& definition, cons
         const auto& argument = arguments[i];
         Type type = argument.arrayType;
         if (argument.type != ValueType::Array && argument.type != ValueType::Object && argument.type != ValueType::Enum &&
+            argument.type != ValueType::Pointer && argument.type != ValueType::Null &&
             argument.type != ValueType::Function && argument.type != ValueType::Void) {
             type = std::make_shared<TypeInfo>();
             type->scalar = argument.type;
@@ -918,6 +953,7 @@ void Assembler::propagateCaptures() {
 }
 
 bool Assembler::requiresAddress(const ASTNode* declaration) const {
+    if (addressTaken_.contains(declaration)) { return true; }
     if (analysisPass_) {
         return true;
     }
@@ -930,6 +966,8 @@ bool Assembler::requiresAddress(const ASTNode* declaration) const {
 }
 
 std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, const std::string& localSymbol) {
+    pointerFacts_.clear();
+    nonnullMemory_.clear();
     auto method = methodOwners_.find(&function);
     currentObject_ = nullptr;
     if (method != methodOwners_.end()) { currentObject_ = method->second; }
@@ -970,6 +1008,7 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
     }
     values_.push_back({"", returnType, {}});
     if (!entryPoint && function.declaredType->declaration) { values_.back().typeInfo = function.declaredType; }
+    if (!entryPoint && function.declaredType->pointee) { values_.back().typeInfo = function.declaredType; }
     std::string name = "main";
     std::string parameters;
     bool indirectResult = returnType == ValueType::Object ||
@@ -1017,6 +1056,11 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
             else { parameters += irType + " " + argument; }
             Value value{valueType(*type), argument};
             if (type->declaration) { value.arrayType = type; }
+            if (type->pointee) {
+                value.arrayType = type;
+                value.origin = Origin::Parameter;
+                pointerFacts_[&parameter] = {false, Origin::Parameter};
+            }
             if (objectParameter) {
                 value.writable = parameter.mutableVariable;
                 if (needsDestruction(*type)) { owners_.back().push_back({value, parameter.mutableVariable, true, &parameter, &function}); }
@@ -1097,7 +1141,62 @@ void Assembler::validateGlobalConstant(const ASTNode& node) const {
     }
 }
 
+Assembler::GlobalAddress Assembler::globalAddress(const ASTNode& node) const {
+    if (node.type == NodeType::Identifier) {
+        const Symbol* binding = symbols_.lookup(*currentNamespace_, node.qualifiers, node.token);
+        if (!binding || binding->kind != SymbolKind::Variable || !declarationScopes_.contains(binding->declaration) ||
+            !symbols_.accessible(*binding, *currentNamespace_) || binding->declaration->declaredType->inferred) {
+            throw error(node.token, "Expected an explicitly typed accessible global variable");
+        }
+        return {binding->declaration->declaredType, "@" + binding->irName, binding->declaration->mutableVariable};
+    }
+    if (node.type == NodeType::MemberAccess) {
+        GlobalAddress base = globalAddress(*node.children[0]);
+        if (!base.type->declaration || base.type->userEnum) { throw error(node.token, "Expected an object"); }
+        const auto& info = userTypes_.at(base.type->declaration);
+        const Symbol* field = symbols_.lookup(*info.scope, {}, node.token);
+        if (!field || field->owner != info.scope || field->kind != SymbolKind::Variable ||
+            !symbols_.accessible(*field, *currentNamespace_)) { throw error(node.token, "Field is inaccessible"); }
+        auto position = std::find(info.fields.begin(), info.fields.end(), field->declaration) - info.fields.begin();
+        std::string operand = "getelementptr (" + llvmType(*base.type) + ", ptr " + base.operand +
+            ", i32 0, i32 " + std::to_string(position) + ")";
+        return {field->declaration->declaredType, operand, base.writable && field->declaration->mutableVariable};
+    }
+    if (node.type == NodeType::Index) {
+        GlobalAddress base = globalAddress(*node.children[0]);
+        const ASTNode& index = *node.children[1];
+        if (!base.type->element || index.type != NodeType::IntegerLiteral) {
+            throw error(node.token, "Global array address requires a constant index");
+        }
+        std::string_view text = index.token.text;
+        int radix = 10;
+        if (text.starts_with("0x") || text.starts_with("0X")) { radix = 16; text.remove_prefix(2); }
+        std::size_t value = 0;
+        auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, radix);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value >= base.type->length) {
+            throw error(index.token, "Array index out of bounds");
+        }
+        std::string operand = "getelementptr (" + llvmType(*base.type) + ", ptr " + base.operand +
+            ", i32 0, i64 " + std::to_string(value) + ")";
+        return {base.type->element, operand, base.writable};
+    }
+    throw error(node.token, "Expected a global address");
+}
+
+std::string Assembler::globalPointerInitializer(const ASTNode& node, const TypeInfo& type) const {
+    if (node.type == NodeType::NullLiteral) { return "null"; }
+    if (node.type != NodeType::UnaryExpression || node.token.text != "&") {
+        throw error(node.token, "Global pointer requires nullptr or a global address");
+    }
+    GlobalAddress address = globalAddress(*node.children[0]);
+    if (!TypeHandler::equal(*type.pointee, *address.type) || (type.pointeeMutable && !address.writable)) {
+        throw error(node.token, "Pointer initializer type mismatch");
+    }
+    return address.operand;
+}
+
 std::string Assembler::globalInitializer(const ASTNode& node, const TypeInfo& type, Value* scalar) {
+    if (type.pointee) { return globalPointerInitializer(node, type); }
     if (type.element) {
         if (node.type != NodeType::ArrayInitializer || node.children.size() != type.length) {
             throw error(node.token, "Array initializer element count mismatch");
@@ -1134,6 +1233,23 @@ std::string Assembler::globalInitializer(const ASTNode& node, const TypeInfo& ty
 std::string Assembler::emitGlobal(const ASTNode& node) {
     const std::string& symbol = irNames_.at(&node);
     std::string name = "@" + symbol;
+    Type pointerType = node.declaredType;
+    const ASTNode& first = *node.children[0];
+    if (pointerType->inferred && first.type == NodeType::UnaryExpression && first.token.text == "&") {
+        GlobalAddress address = globalAddress(*first.children[0]);
+        pointerType = std::make_shared<TypeInfo>();
+        pointerType->pointee = address.type;
+        pointerType->pointeeMutable = address.writable;
+    }
+    if (pointerType->pointee) {
+        const ASTNode& initializer = *node.children[0];
+        std::string operand = globalPointerInitializer(initializer, *pointerType);
+        Value value{ValueType::Pointer, name, std::nullopt, pointerType};
+        globals_.emplace(symbol, Variable{value, node.mutableVariable, true, &node});
+        std::string kind = "constant";
+        if (node.mutableVariable) { kind = "global"; }
+        return name + " = " + kind + " ptr " + operand + "\n";
+    }
     if (node.declaredType->isFunction) {
         if (node.children[0]->type == NodeType::Identifier &&
             resolveName(node.children[0]->token.text, node.children[0]->qualifiers).kind == BindingKind::Variable) {
@@ -1142,7 +1258,7 @@ std::string Assembler::emitGlobal(const ASTNode& node) {
         Value value = emitFunctionValue(*node.children[0]);
         std::string initializer = value.operand;
         value.operand = name;
-        globals_.emplace(symbol, Variable{std::move(value), node.mutableVariable, true});
+        globals_.emplace(symbol, Variable{std::move(value), node.mutableVariable, true, &node});
         std::string kind = "constant ";
         if (node.mutableVariable) {
             kind = "global ";
@@ -1155,7 +1271,7 @@ std::string Assembler::emitGlobal(const ASTNode& node) {
         Value value{valueType(*type), name};
         value.arrayType = type;
         value.writable = node.mutableVariable;
-        globals_.emplace(symbol, Variable{value, node.mutableVariable, true});
+        globals_.emplace(symbol, Variable{value, node.mutableVariable, true, &node});
         globalObjectInitializers_.push_back(&node);
         return name + " = global " + llvmType(*type) + " zeroinitializer\n";
     }
@@ -1176,7 +1292,7 @@ std::string Assembler::emitGlobal(const ASTNode& node) {
     std::string initializer = globalInitializer(*node.children[0], *type, &value);
     wideConstants_ = previousWide;
     value.operand = name;
-    if (type->declaration) { value.arrayType = type; }
+    if (type->declaration || type->pointee) { value.arrayType = type; }
     if (type->element) {
         value = {ValueType::Array, name, std::nullopt, type, node.mutableVariable};
     }
@@ -1184,7 +1300,7 @@ std::string Assembler::emitGlobal(const ASTNode& node) {
         value.constant.reset();
         value.floatingConstant.reset();
     }
-    globals_.emplace(symbol, Variable{std::move(value), node.mutableVariable, true, nullptr, nullptr, node.constantVariable});
+    globals_.emplace(symbol, Variable{std::move(value), node.mutableVariable, true, &node, nullptr, node.constantVariable});
     std::string kind = "constant ";
     if (node.mutableVariable) {
         kind = "global ";
@@ -1289,6 +1405,14 @@ Assembler::Binding Assembler::resolveName(const std::string& name, const std::ve
 }
 
 bool Assembler::matches(const Value& value, const TypeInfo& type) const {
+    if (type.pointee) {
+        if (value.type == ValueType::Null) { return true; }
+        if (value.type == ValueType::Pointer && value.operand == "null") { return true; }
+        if (value.type == ValueType::Pointer && !value.arrayType) { return true; }
+        if (value.type != ValueType::Pointer || !value.arrayType || !value.arrayType->pointee) { return false; }
+        if (type.pointeeMutable && !value.arrayType->pointeeMutable) { return false; }
+        return TypeHandler::equal(*type.pointee, *value.arrayType->pointee);
+    }
     if (value.type != valueType(type)) { return false; }
     if (type.element || type.declaration) {
         return value.arrayType && TypeHandler::equal(*value.arrayType, type);
@@ -1297,6 +1421,7 @@ bool Assembler::matches(const Value& value, const TypeInfo& type) const {
 }
 
 std::string Assembler::valueLLVM(const Value& value) const {
+    if (value.type == ValueType::Pointer || value.type == ValueType::Null) { return "ptr"; }
     if ((value.type == ValueType::Object || value.type == ValueType::Enum || value.type == ValueType::Array) && value.arrayType) {
         return llvmType(*value.arrayType);
     }
@@ -1345,7 +1470,15 @@ Assembler::Value Assembler::emitMethodCall(const ASTNode& node) {
     if (!analysisPass_ && mutatingMethods_.contains(method) && !object.writable) {
         throw error(node.token, "Mutating method requires a mutable object");
     }
-    return emitFunctionCall(*method, "@" + methodSymbols_.at(method), node.token, node.children, false, node.typeArguments, object.operand);
+    Value result = emitFunctionCall(*method, "@" + methodSymbols_.at(method), node.token, node.children, false, node.typeArguments, object.operand);
+    if (result.type == ValueType::Pointer && object.origin == Origin::Local) {
+        if (result.origin == Origin::Local && result.lifetime != object.lifetime) {
+            result.lifetime = nullptr;
+        }
+        else { result.lifetime = object.lifetime; }
+        result.origin = Origin::Local;
+    }
+    return result;
 }
 
 [[noreturn]] void Assembler::captureError(const Token& token) const {
@@ -1524,12 +1657,14 @@ Assembler::Value Assembler::emitFunctionCall(const ASTNode& definition, std::str
         }
         else { parameters += llvmType(expected) + " " + value.operand; }
     }
+    invalidatePointerFacts();
     if (objectResult || ownedArrayResult) {
         if (resultAddress == replacementTarget_ && !resultAddress.empty()) { destroy(*function.declaredType, resultAddress); }
         output_ << "    call void " << callee << "(" << parameters << ")\n";
         Value value{valueType(*function.declaredType), resultAddress};
         value.arrayType = function.declaredType;
         value.temporary = temporaryResult;
+        if (temporaryResult) { value.origin = Origin::Local; }
         if (temporaryResult && needsDestruction(*value.arrayType)) { temporaries_.push_back(value); }
         return value;
     }
@@ -1546,29 +1681,52 @@ Assembler::Value Assembler::emitFunctionCall(const ASTNode& definition, std::str
         output_ << "    store " << llvmType(*type) << " " << result << ", ptr " << address << "\n";
         Value value{ValueType::Array, address, std::nullopt, type};
         value.temporary = true;
+        value.origin = Origin::Local;
         return value;
     }
     Value value{valueType(*type), result};
-    if (type->declaration) { value.arrayType = type; }
+    if (type->declaration || type->pointee) { value.arrayType = type; }
+    if (type->pointee) {
+        for (const auto& argument : actual) {
+            if (argument.type != ValueType::Pointer || argument.origin != Origin::Local) { continue; }
+            if (value.origin != Origin::Local) {
+                value.origin = Origin::Local;
+                value.lifetime = argument.lifetime;
+            }
+            else if (value.lifetime != argument.lifetime) { value.lifetime = nullptr; }
+        }
+    }
     return value;
 }
 
 Assembler::Value Assembler::readVariable(const Variable& variable) {
+    Value value = variable.value;
+    if (value.type == ValueType::Pointer) {
+        auto fact = pointerFacts_.find(variable.declaration);
+        if (fact != pointerFacts_.end()) {
+            value.nonnull = fact->second.nonnull;
+            value.origin = fact->second.origin;
+            value.pointsTo = fact->second.pointsTo;
+            value.lifetime = fact->second.lifetime;
+        }
+        else { value.nonnull = false; value.origin = Origin::Unknown; }
+    }
+    if (value.type == ValueType::Object || value.type == ValueType::Array) {
+        value.origin = Origin::Local;
+        value.lifetime = variable.declaration;
+        if (!variable.owner) { value.origin = Origin::External; }
+    }
     if (variable.value.type == ValueType::Array || variable.value.type == ValueType::Object) {
-        return variable.value;
+        return value;
     }
-    if (!variable.isMutable && !variable.stored) {
-        return variable.value;
-    }
+    if (!variable.isMutable && !variable.stored) { return value; }
     std::string result = registerName();
     if (variable.value.type == ValueType::Function) {
         output_ << "    " << result << " = load ptr, ptr " << variable.value.operand << "\n";
-        Value value = variable.value;
         value.operand = std::move(result);
         return value;
     }
     output_ << "    " << result << " = load " << valueLLVM(variable.value) << ", ptr " << variable.value.operand << "\n";
-    Value value = variable.value;
     value.operand = std::move(result);
     return value;
 }
@@ -1580,6 +1738,7 @@ std::string Assembler::loadAggregate(const Value& array) {
 }
 
 Assembler::ValueType Assembler::valueType(const TypeInfo& type) {
+    if (type.pointee) { return ValueType::Pointer; }
     if (type.declaration) {
         if (type.userEnum) { return ValueType::Enum; }
         return ValueType::Object;
@@ -1601,6 +1760,7 @@ std::string Assembler::scalarType(ValueType type) {
 }
 
 std::string Assembler::llvmType(const TypeInfo& type) const {
+    if (type.pointee) { return "ptr"; }
     if (type.declaration) {
         if (type.userEnum) {
             const ASTNode* declaration = type.declaration;
@@ -1657,7 +1817,194 @@ Assembler::ElementAddress Assembler::emitIndexAddress(const ASTNode& node) {
     output_ << "    " << address << " = getelementptr " << llvmType(*base.arrayType)
             << ", ptr " << base.operand << ", i32 0, i64 " << indexOperand << "\n";
     if (base.operand == selfAddress_ || selfDerived_.contains(base.operand)) { selfDerived_.insert(address); }
-    return {base.arrayType->element, address, base.writable};
+    return {base.arrayType->element, address, base.writable, nullptr, base.origin, nullptr, base.lifetime};
+}
+
+Assembler::Value Assembler::dereference(const ASTNode& node) {
+    Value pointer = emitExpression(*node.children[0]);
+    if (pointer.type != ValueType::Pointer || !pointer.arrayType || !pointer.arrayType->pointee) {
+        throw error(node.token, "Dereference requires a pointer");
+    }
+    if (!pointer.nonnull && !pointer.uncheckedAllowed && !acknowledged_) {
+        throw error(node.token, "Pointer must be checked against nullptr before dereference");
+    }
+    if (pointer.origin == Origin::Local) {
+        bool alive = false;
+        for (const auto& scope : scopes_) {
+            for (const auto& [name, variable] : scope) {
+                if (pointer.lifetime && variable.declaration == pointer.lifetime) { alive = true; }
+            }
+        }
+        if (!alive) { throw error(node.token, "Pointer refers to an object outside its lifetime"); }
+    }
+    return pointer;
+}
+
+Assembler::PointerFacts Assembler::mergePointerFacts(const PointerFacts& left, const PointerFacts& right) {
+    PointerFacts result;
+    for (const auto& [declaration, fact] : left) {
+        auto found = right.find(declaration);
+        if (found == right.end()) { continue; }
+        PointerFact merged;
+        merged.nonnull = fact.nonnull && found->second.nonnull;
+        if (fact.origin == found->second.origin) { merged.origin = fact.origin; }
+        else if (fact.origin == Origin::Local || found->second.origin == Origin::Local) { merged.origin = Origin::Local; }
+        if (fact.pointsTo == found->second.pointsTo) { merged.pointsTo = fact.pointsTo; }
+        if (fact.lifetime == found->second.lifetime) { merged.lifetime = fact.lifetime; }
+        result.emplace(declaration, merged);
+    }
+    return result;
+}
+
+void Assembler::invalidatePointerFacts() {
+    nonnullMemory_.clear();
+    for (auto& [declaration, fact] : pointerFacts_) {
+        if (declarationScopes_.contains(declaration)) {
+            fact = {false, Origin::External};
+        }
+        else if (addressTaken_.contains(declaration)) {
+            fact.nonnull = false;
+            fact.pointsTo = nullptr;
+        }
+    }
+}
+
+std::string Assembler::pointerPath(const ASTNode& node) const {
+    if (node.type == NodeType::Identifier) {
+        Binding binding = resolveName(node.token.text, node.qualifiers);
+        if (binding.kind == BindingKind::Variable && binding.variable->declaration) {
+            return std::to_string(reinterpret_cast<std::uintptr_t>(binding.variable->declaration));
+        }
+        if (binding.kind == BindingKind::Field && currentObject_) {
+            return "self." + node.token.text;
+        }
+        return {};
+    }
+    if (node.type == NodeType::MemberAccess || node.type == NodeType::Index || node.type == NodeType::UnaryExpression) {
+        std::string base = pointerPath(*node.children[0]);
+        if (base.empty()) { return {}; }
+        if (node.type == NodeType::MemberAccess) { return base + "." + node.token.text; }
+        if (node.type == NodeType::Index && node.children[1]->type == NodeType::IntegerLiteral) {
+            return base + "[" + node.children[1]->token.text + "]";
+        }
+        if (node.type == NodeType::UnaryExpression && node.token.text == "*") { return "*(" + base + ")"; }
+    }
+    return {};
+}
+
+void Assembler::applyMemoryFact(const ASTNode& node, Value& value) const {
+    if (value.type != ValueType::Pointer) { return; }
+    std::string path = pointerPath(node);
+    if (!path.empty() && nonnullMemory_.contains(path)) { value.nonnull = true; }
+}
+
+bool Assembler::conditionMayCall(const ASTNode& node) const {
+    if (node.type == NodeType::FunctionCall || node.type == NodeType::MethodCall ||
+        node.type == NodeType::FunctionExpression) { return true; }
+    if (node.type == NodeType::Identifier) {
+        Binding binding = resolveName(node.token.text, node.qualifiers);
+        if (binding.kind == BindingKind::Function || binding.kind == BindingKind::Method ||
+            (binding.kind == BindingKind::Variable && binding.variable->value.type == ValueType::Function)) { return true; }
+        if (binding.kind == BindingKind::EnumMember && binding.symbol->owner->declaration->functionEnum) { return true; }
+    }
+    for (const auto& child : node.children) {
+        if (conditionMayCall(*child)) { return true; }
+    }
+    return false;
+}
+
+void Assembler::refinePointers(const ASTNode& condition, bool truth) {
+    if (condition.type == NodeType::BinaryExpression && condition.token.text == "&&" && truth) {
+        refinePointers(*condition.children[0], true);
+        if (conditionMayCall(*condition.children[1])) { invalidatePointerFacts(); }
+        refinePointers(*condition.children[1], true);
+        return;
+    }
+    if (condition.type != NodeType::ChainedComparison || condition.operators.size() != 1) { return; }
+    const auto& op = condition.operators[0].text;
+    if (op != "==" && op != "!=") { return; }
+    const ASTNode* name = condition.children[0].get();
+    const ASTNode* null = condition.children[1].get();
+    if (name->type == NodeType::NullLiteral) { std::swap(name, null); }
+    if (null->type != NodeType::NullLiteral) { return; }
+    if (name->type != NodeType::Identifier) {
+        std::string path = pointerPath(*name);
+        if (!path.empty()) {
+            bool nonnull = truth;
+            if (op == "==") { nonnull = !truth; }
+            if (nonnull) { nonnullMemory_.insert(path); }
+            else { nonnullMemory_.erase(path); }
+        }
+        return;
+    }
+    Binding binding = resolveName(name->token.text, name->qualifiers);
+    if (binding.kind == BindingKind::Field) {
+        std::string path = pointerPath(*name);
+        bool nonnull = truth;
+        if (op == "==") { nonnull = !truth; }
+        if (nonnull) { nonnullMemory_.insert(path); }
+        else { nonnullMemory_.erase(path); }
+        return;
+    }
+    if (binding.kind != BindingKind::Variable || binding.variable->value.type != ValueType::Pointer ||
+        !binding.variable->declaration) { return; }
+    auto& fact = pointerFacts_[binding.variable->declaration];
+    if (!binding.variable->owner) { fact.origin = Origin::External; }
+    if (op == "!=") { fact.nonnull = truth; }
+    else { fact.nonnull = !truth; }
+}
+
+Assembler::ElementAddress Assembler::emitAddress(const ASTNode& node) {
+    if (node.type == NodeType::UnaryExpression && node.token.text == "ack") {
+        if (node.children[0]->type != NodeType::UnaryExpression || node.children[0]->token.text != "*") {
+            throw error(node.token, "ack assignment requires a dereference");
+        }
+        bool previous = acknowledged_;
+        acknowledged_ = true;
+        auto address = emitAddress(*node.children[0]);
+        acknowledged_ = previous;
+        return address;
+    }
+    if (node.type == NodeType::Identifier) {
+        Binding binding = resolveName(node.token.text, node.qualifiers);
+        if (binding.kind == BindingKind::Field && currentObject_) {
+            Value self{ValueType::Object, selfAddress_};
+            self.arrayType = userTypes_.at(currentObject_).type;
+            self.writable = true;
+            self.origin = Origin::Parameter;
+            auto field = fieldAddress(self, node.token);
+            field.origin = self.origin;
+            return field;
+        }
+        if (binding.kind != BindingKind::Variable) { throw error(node.token, "Address requires a variable"); }
+        const Variable& variable = *binding.variable;
+        if (analysisPass_ && variable.declaration) { addressTaken_.insert(variable.declaration); }
+        Type type = variable.declaration ? variable.declaration->declaredType : nullptr;
+        if (!type || type->inferred) {
+            type = variable.value.arrayType;
+            if (!type) {
+                type = std::make_shared<TypeInfo>();
+                type->scalar = variable.value.type;
+                type->isBool = variable.value.type == ValueType::Bool;
+            }
+        }
+        if (variable.value.type == ValueType::Function) { throw error(node.token, "Cannot take address of a function variable"); }
+        Origin origin = Origin::Local;
+        if (!variable.owner) { origin = Origin::External; }
+        return {type, variable.value.operand, variable.isMutable, nullptr, origin, variable.declaration, variable.declaration};
+    }
+    if (node.type == NodeType::Index) { return emitIndexAddress(node); }
+    if (node.type == NodeType::MemberAccess) {
+        Value object = emitExpression(*node.children[0]);
+        auto field = fieldAddress(object, node.token);
+        field.origin = object.origin;
+        return field;
+    }
+    if (node.type == NodeType::UnaryExpression && node.token.text == "*") {
+        Value pointer = dereference(node);
+        return {pointer.arrayType->pointee, pointer.operand, pointer.arrayType->pointeeMutable, nullptr, pointer.origin, pointer.pointsTo, pointer.lifetime};
+    }
+    throw error(node.token, "Address requires an assignable expression");
 }
 
 void Assembler::initializeArray(const ASTNode& initializer, const TypeInfo& type, const std::string& address) {
@@ -1972,6 +2319,12 @@ void Assembler::emitStatement(const ASTNode& node) {
         if ((!node.declaredType->inferred && !matches(value, *node.declaredType)) || value.type != declared) {
             throw error(node.token, "Initializer type mismatch");
         }
+        if (value.type == ValueType::Null) { throw error(node.token, "Cannot infer a pointer type from nullptr"); }
+        if (value.type == ValueType::Pointer) {
+            pointerFacts_[&node] = {value.nonnull, value.origin, value.pointsTo, value.lifetime};
+            if (!node.declaredType->inferred) { value.arrayType = node.declaredType; }
+            value.uncheckedAllowed = false;
+        }
         bool stored = node.mutableVariable || requiresAddress(&node);
         if (stored) {
             std::string storage = registerName();
@@ -2009,23 +2362,30 @@ void Assembler::emitStatement(const ASTNode& node) {
                 if (analysisPass_ && methodOwners_.contains(currentFunction_)) { mutatingMethods_.insert(currentFunction_); }
             }
         }
-        if (!field && target.type != NodeType::Identifier && target.type != NodeType::Index) {
+        if (!field && target.type != NodeType::Identifier && target.type != NodeType::Index &&
+            !(target.type == NodeType::UnaryExpression && (target.token.text == "*" || target.token.text == "ack"))) {
             throw error(node.token, "Assignment requires a variable or array element");
         }
         Variable variable;
         if (field) {
             variable = {{valueType(*field->type), field->address}, field->writable, true};
-            if (field->type->declaration) { variable.value.arrayType = field->type; }
+            if (field->type->declaration || field->type->pointee) { variable.value.arrayType = field->type; }
         }
         else if (target.type == NodeType::Index) {
             ElementAddress element = emitIndexAddress(target);
             if (!element.writable) { throw error(node.token, "Cannot assign to immutable array"); }
             if (element.type->element) { throw error(node.token, "Array assignment is not supported"); }
             variable = {{valueType(*element.type), element.address}, true};
-            if (element.type->declaration) { variable.value.arrayType = element.type; }
+            if (element.type->declaration || element.type->pointee) { variable.value.arrayType = element.type; }
             if (analysisPass_ && selfDerived_.contains(element.address) && methodOwners_.contains(currentFunction_)) {
                 mutatingMethods_.insert(currentFunction_);
             }
+        }
+        else if (target.type == NodeType::UnaryExpression) {
+            auto element = emitAddress(target);
+            variable = {{valueType(*element.type), element.address, std::nullopt, element.type}, element.writable, true};
+            variable.declaration = element.declaration;
+            if (element.declaration && !declarationScopes_.contains(element.declaration)) { variable.owner = currentFunction_; }
         }
         else { variable = findVariable(target); }
         if (!variable.isMutable) {
@@ -2059,6 +2419,7 @@ void Assembler::emitStatement(const ASTNode& node) {
                 if (value.temporary) { throw error(node.token, "Object assignment requires direct construction"); }
                 copyObject(variable.value.arrayType, value, node.token, address);
             }
+            nonnullMemory_.clear();
             return;
         }
         if (variable.value.type == ValueType::Function) {
@@ -2070,6 +2431,7 @@ void Assembler::emitStatement(const ASTNode& node) {
                 throw error(node.token, "Function signature mismatch");
             }
             output_ << "    store ptr " << value.operand << ", ptr " << address << "\n";
+            nonnullMemory_.clear();
             return;
         }
         std::optional<Value> left;
@@ -2088,11 +2450,24 @@ void Assembler::emitStatement(const ASTNode& node) {
         if (value.type != variable.value.type) {
             throw error(node.token, "Assignment type mismatch");
         }
+        if (variable.value.type == ValueType::Pointer) {
+            if (assignment.text != "=" || !variable.value.arrayType || !matches(value, *variable.value.arrayType)) {
+                throw error(node.token, "Pointer assignment type mismatch");
+            }
+            if ((target.type == NodeType::Identifier || target.type == NodeType::UnaryExpression) && variable.owner && variable.declaration) {
+                pointerFacts_[variable.declaration] = {value.nonnull, value.origin, value.pointsTo, value.lifetime};
+            }
+            else {
+                if (value.origin != Origin::External) { throw error(node.token, "Cannot store a pointer with local or unknown lifetime here"); }
+                invalidatePointerFacts();
+            }
+        }
         if (variable.value.type == ValueType::Enum && (!value.arrayType || !variable.value.arrayType ||
             !TypeHandler::equal(*value.arrayType, *variable.value.arrayType))) {
             throw error(node.token, "Enum assignment type mismatch");
         }
         output_ << "    store " << valueLLVM(value) << " " << value.operand << ", ptr " << address << "\n";
+        nonnullMemory_.clear();
     }
     else if (node.type == NodeType::WhileStatement) {
         std::string conditionBlock = blockName();
@@ -2100,12 +2475,21 @@ void Assembler::emitStatement(const ASTNode& node) {
         std::string exitBlock = blockName();
         branch(conditionBlock);
         startBlock(conditionBlock);
+        nonnullMemory_.clear();
+        for (auto& [declaration, fact] : pointerFacts_) {
+            if (declaration->mutableVariable) {
+                fact.nonnull = false;
+                fact.pointsTo = nullptr;
+            }
+        }
         Value condition = emitExpression(*node.children[0]);
         if (condition.type != ValueType::Bool) {
             throw error(node.token, "While condition must be bool");
         }
         output_ << "    br i1 " << condition.operand << ", label %" << bodyBlock << ", label %" << exitBlock << "\n";
         startBlock(bodyBlock);
+        auto pointersBefore = pointerFacts_;
+        refinePointers(*node.children[0], true);
         auto fieldsBefore = initializedFields_;
         bool wasUnreachable = unreachableEvaluation_;
         unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant == 0);
@@ -2116,6 +2500,9 @@ void Assembler::emitStatement(const ASTNode& node) {
             branch(conditionBlock);
         }
         startBlock(exitBlock);
+        nonnullMemory_.clear();
+        pointerFacts_ = mergePointerFacts(pointersBefore, pointerFacts_);
+        refinePointers(*node.children[0], false);
     }
     else if (node.type == NodeType::Return) {
         Value value{ValueType::Void, ""};
@@ -2141,6 +2528,28 @@ void Assembler::emitStatement(const ASTNode& node) {
             throw error(node.token, "Return type mismatch");
         }
         scope.type = value.type;
+        if (value.type == ValueType::Pointer) {
+            if (scope.typeInfo && value.arrayType && !matches(value, *scope.typeInfo)) {
+                throw error(node.token, "Return pointer type mismatch");
+            }
+            if (!scope.typeInfo && value.arrayType) { scope.typeInfo = value.arrayType; }
+            if (scope.target.empty() && value.origin != Origin::External && value.origin != Origin::Parameter) {
+                throw error(node.token, "Cannot return a pointer with local or unknown lifetime");
+            }
+            if (scope.incoming.empty()) {
+                scope.origin = value.origin;
+                scope.nonnull = value.nonnull;
+                scope.lifetime = value.lifetime;
+            }
+            else {
+                if (scope.origin != value.origin) {
+                    if (scope.origin == Origin::Local || value.origin == Origin::Local) { scope.origin = Origin::Local; }
+                    else { scope.origin = Origin::Unknown; }
+                }
+                scope.nonnull = scope.nonnull && value.nonnull;
+                if (scope.lifetime != value.lifetime) { scope.lifetime = nullptr; }
+            }
+        }
         if (value.type == ValueType::Enum || value.type == ValueType::Object) {
             if (scope.typeInfo && !TypeHandler::equal(*scope.typeInfo, *value.arrayType)) {
                 throw error(node.token, "Return type mismatch");
@@ -2236,11 +2645,16 @@ Assembler::Value Assembler::emitIf(const ASTNode& node, bool expression, std::op
     }
     bool wasUnreachable = unreachableEvaluation_;
     auto fieldsBefore = initializedFields_;
+    auto pointersBefore = pointerFacts_;
+    auto memoryBefore = nonnullMemory_;
+    refinePointers(*node.children[0], true);
     unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant == 0);
     startBlock(yes);
     emitBlock(*node.children[1]);
     bool yesFalls = !terminated_;
     auto fieldsYes = initializedFields_;
+    auto pointersYes = pointerFacts_;
+    auto memoryYes = nonnullMemory_;
     if (yesFalls) {
         if (expression) {
             throw error(node.token, "If expression has a path without a value");
@@ -2249,11 +2663,25 @@ Assembler::Value Assembler::emitIf(const ASTNode& node, bool expression, std::op
     }
     startBlock(no);
     initializedFields_ = fieldsBefore;
+    pointerFacts_ = pointersBefore;
+    nonnullMemory_ = memoryBefore;
+    refinePointers(*node.children[0], false);
     unreachableEvaluation_ = wasUnreachable || (condition.constant && *condition.constant != 0);
     if (node.children.size() == 3) {
         emitBlock(*node.children[2]);
     }
     bool noFalls = !terminated_;
+    if (yesFalls && noFalls) {
+        pointerFacts_ = mergePointerFacts(pointersYes, pointerFacts_);
+        for (auto it = nonnullMemory_.begin(); it != nonnullMemory_.end();) {
+            if (!memoryYes.contains(*it)) { it = nonnullMemory_.erase(it); }
+            else { ++it; }
+        }
+    }
+    else if (yesFalls) {
+        pointerFacts_ = std::move(pointersYes);
+        nonnullMemory_ = std::move(memoryYes);
+    }
     if (yesFalls && noFalls) {
         for (auto it = initializedFields_.begin(); it != initializedFields_.end();) {
             if (!fieldsYes.contains(*it)) { it = initializedFields_.erase(it); }
@@ -2277,7 +2705,7 @@ Assembler::Value Assembler::emitIf(const ASTNode& node, bool expression, std::op
         startBlock(merge);
         std::string result = registerName();
         output_ << "    " << result << " = phi ";
-        if (scope.type == ValueType::Object) { output_ << "ptr "; }
+        if (scope.type == ValueType::Object || scope.type == ValueType::Pointer) { output_ << "ptr "; }
         else if (scope.typeInfo) { output_ << llvmType(*scope.typeInfo) << " "; }
         else { output_ << scalarType(*scope.type) << " "; }
         for (std::size_t i = 0; i < scope.incoming.size(); ++i) {
@@ -2289,6 +2717,9 @@ Assembler::Value Assembler::emitIf(const ASTNode& node, bool expression, std::op
         output_ << "\n";
         Value value{*scope.type, result};
         value.arrayType = scope.typeInfo;
+        value.origin = scope.origin;
+        value.nonnull = scope.nonnull;
+        value.lifetime = scope.lifetime;
         return value;
     }
     if (yesFalls || noFalls) {
@@ -2383,6 +2814,12 @@ std::optional<Assembler::ValueType> Assembler::numericHint(const ASTNode& node) 
 }
 
 Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<ValueType> expected) {
+    if (node.type == NodeType::NullLiteral) {
+        Value value{ValueType::Null, "null"};
+        if (expected == ValueType::Pointer) { value.type = ValueType::Pointer; }
+        value.origin = Origin::External;
+        return value;
+    }
     if (node.type == NodeType::BooleanLiteral) {
         return {ValueType::Bool, node.token.text, node.token.text == "true"};
     }
@@ -2418,7 +2855,10 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
             Value self{ValueType::Object, selfAddress_};
             self.arrayType = userTypes_.at(currentObject_).type;
             self.writable = true;
-            return readField(fieldAddress(self, node.token));
+            self.origin = Origin::Parameter;
+            Value value = readField(fieldAddress(self, node.token));
+            applyMemoryFact(node, value);
+            return value;
         }
         if (binding.kind == BindingKind::EnumMember) {
             if (binding.symbol->owner->declaration->functionEnum) {
@@ -2462,20 +2902,29 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
     }
     if (node.type == NodeType::MethodCall) { return emitMethodCall(node); }
     if (node.type == NodeType::MemberAccess) {
-        return readField(fieldAddress(emitExpression(*node.children[0]), node.token));
+        Value value = readField(fieldAddress(emitExpression(*node.children[0]), node.token));
+        applyMemoryFact(node, value);
+        return value;
     }
     if (node.type == NodeType::Index) {
         ElementAddress element = emitIndexAddress(node);
         if (valueType(*element.type) == ValueType::Object) {
-            return {ValueType::Object, element.address, std::nullopt, element.type, element.writable};
+            Value value{ValueType::Object, element.address, std::nullopt, element.type, element.writable};
+            value.origin = element.origin;
+            value.lifetime = element.lifetime;
+            return value;
         }
         if (element.type->element) {
-            return {ValueType::Array, element.address, std::nullopt, element.type, element.writable};
+            Value value{ValueType::Array, element.address, std::nullopt, element.type, element.writable};
+            value.origin = element.origin;
+            value.lifetime = element.lifetime;
+            return value;
         }
         std::string result = registerName();
         output_ << "    " << result << " = load " << llvmType(*element.type) << ", ptr " << element.address << "\n";
         Value value{valueType(*element.type), result};
-        if (element.type->declaration) { value.arrayType = element.type; }
+        if (element.type->declaration || element.type->pointee) { value.arrayType = element.type; }
+        applyMemoryFact(node, value);
         return value;
     }
     if (node.type == NodeType::IfExpression) {
@@ -2539,6 +2988,57 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
     }
     if (node.type == NodeType::UnaryExpression) {
         const auto& child = *node.children[0];
+        if (node.token.text == "&") {
+            auto address = emitAddress(child);
+            if (address.origin == Origin::Local && !address.lifetime) {
+                throw error(node.token, "Cannot take the address of a temporary");
+            }
+            if (analysisPass_ && address.writable && selfDerived_.contains(address.address) &&
+                methodOwners_.contains(currentFunction_)) {
+                mutatingMethods_.insert(currentFunction_);
+            }
+            auto type = std::make_shared<TypeInfo>();
+            type->pointee = address.type;
+            type->pointeeMutable = address.writable;
+            Value value{ValueType::Pointer, address.address, std::nullopt, type};
+            value.nonnull = true;
+            value.origin = address.origin;
+            value.pointsTo = address.declaration;
+            value.lifetime = address.lifetime;
+            return value;
+        }
+        if (node.token.text == "ack") {
+            bool previous = acknowledged_;
+            acknowledged_ = true;
+            Value value = emitExpression(child, expected);
+            acknowledged_ = previous;
+            if (value.type == ValueType::Pointer) { value.uncheckedAllowed = true; }
+            return value;
+        }
+        if (node.token.text == "*") {
+            Value pointer = dereference(node);
+            Type type = pointer.arrayType->pointee;
+            Value value{valueType(*type), pointer.operand, std::nullopt, type, pointer.arrayType->pointeeMutable};
+            value.origin = pointer.origin;
+            value.lifetime = pointer.lifetime;
+            value.pointsTo = pointer.pointsTo;
+            if (value.type == ValueType::Object || value.type == ValueType::Array) { return value; }
+            std::string result = registerName();
+            output_ << "    " << result << " = load " << llvmType(*type) << ", ptr " << pointer.operand << "\n";
+            value.operand = result;
+            if (value.type == ValueType::Pointer) {
+                value.origin = Origin::Unknown;
+                auto fact = pointerFacts_.find(pointer.pointsTo);
+                if (fact != pointerFacts_.end()) {
+                    value.nonnull = fact->second.nonnull;
+                    value.origin = fact->second.origin;
+                    value.pointsTo = fact->second.pointsTo;
+                    value.lifetime = fact->second.lifetime;
+                }
+                applyMemoryFact(node, value);
+            }
+            return value;
+        }
         if (child.type == NodeType::IntegerLiteral || child.type == NodeType::FloatingLiteral) {
             return numericLiteral(child.token, expected, true);
         }
@@ -2597,9 +3097,17 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
         auto merge = blockName();
         output_ << "    br i1 " << left.operand << ", label %" << next << ", label %" << merge << "\n";
         startBlock(next);
+        auto facts = pointerFacts_;
+        auto memory = nonnullMemory_;
+        refinePointers(*node.children[0], true);
         bool previous = unreachableEvaluation_;
         unreachableEvaluation_ = previous || left.constant == 0;
         Value right = emitExpression(*node.children[1]);
+        pointerFacts_ = mergePointerFacts(facts, pointerFacts_);
+        for (auto it = nonnullMemory_.begin(); it != nonnullMemory_.end();) {
+            if (!memory.contains(*it)) { it = nonnullMemory_.erase(it); }
+            else { ++it; }
+        }
         unreachableEvaluation_ = previous;
         if (right.type != ValueType::Bool) {
             throw error(node.token, "Expected bool operand");
@@ -2689,6 +3197,23 @@ Assembler::Value Assembler::widen(Value value, ValueType target, const Token& to
 
 Assembler::Value Assembler::emitBinary(const Token& token, Value left, Value right) {
     const std::string& op = token.text;
+    if (left.type == ValueType::Pointer || right.type == ValueType::Pointer ||
+        left.type == ValueType::Null || right.type == ValueType::Null) {
+        if (op != "==" && op != "!=") { throw error(token, "Pointers support only equality comparisons"); }
+        if ((left.type != ValueType::Pointer && left.type != ValueType::Null) ||
+            (right.type != ValueType::Pointer && right.type != ValueType::Null)) {
+            throw error(token, "Pointer comparison type mismatch");
+        }
+        if (left.arrayType && right.arrayType &&
+            !TypeHandler::equal(*left.arrayType->pointee, *right.arrayType->pointee)) {
+            throw error(token, "Pointer comparison type mismatch");
+        }
+        std::string result = registerName();
+        std::string predicate = "eq";
+        if (op == "!=") { predicate = "ne"; }
+        output_ << "    " << result << " = icmp " << predicate << " ptr " << left.operand << ", " << right.operand << "\n";
+        return {ValueType::Bool, result};
+    }
     if (left.type == ValueType::Enum || right.type == ValueType::Enum) {
         if (left.type != right.type || !left.arrayType || !right.arrayType ||
             !TypeHandler::equal(*left.arrayType, *right.arrayType) || (op != "==" && op != "!=")) {
@@ -2715,6 +3240,20 @@ Assembler::Value Assembler::emitBinary(const Token& token, Value left, Value rig
     bool equalityType = (left.type == ValueType::Bool || left.type == ValueType::UniChar) && (op == "==" || op == "!=");
     if (left.type != right.type || (!integer && !floating && !equalityType)) {
         throw error(token, "Operand type mismatch");
+    }
+    if (op == "&") {
+        if (!integer) { throw error(token, "Bitwise AND requires integers"); }
+        std::optional<BigInteger> constant;
+        if (left.constant && right.constant) {
+            constant = bitwiseAnd(*left.constant, *right.constant, TypeHandler::get(left.type));
+        }
+        if (foldingConstants_) {
+            if (!constant) { throw error(token, "Expected constant expression"); }
+            return {left.type, constant->str(), constant};
+        }
+        std::string result = registerName();
+        output_ << "    " << result << " = and " << scalarType(left.type) << " " << left.operand << ", " << right.operand << "\n";
+        return {left.type, result, constant};
     }
     if (op == "`") {
         if (!integer) {

@@ -1,0 +1,6 @@
+int main() {
+    int x = 42;
+    mut int* p = &x;
+    p = nullptr;
+    return *p;
+}

@@ -1,0 +1,20 @@
+struct Holder {
+    mut int* value = nullptr;
+    int read() {
+        if (value != nullptr) {
+            return *value;
+        }
+        return 0;
+    }
+}
+
+int x = 42;
+
+int main() {
+    mut Holder h {};
+    h.value = &x;
+    if (h.value != nullptr) {
+        return *h.value;
+    }
+    return 0;
+}

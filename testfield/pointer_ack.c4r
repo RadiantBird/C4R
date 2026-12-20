@@ -1,0 +1,13 @@
+int read(int* p) {
+    return ack *p;
+}
+
+void write((mut int)* p) {
+    ack *p = 42;
+}
+
+int main() {
+    mut int x = 0;
+    write(&x);
+    return read(&x);
+}

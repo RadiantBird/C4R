@@ -1,0 +1,13 @@
+int main() {
+    mut int a = 10;
+    mut int b = 20;
+    int* p = &a, other = &b;
+    mut int* q = &a;
+    (mut int)* r = &a;
+    mut (mut int)* s = &a;
+    q = other;
+    *r = 30;
+    s = &b;
+    *s = 12;
+    return *p + *q;
+}

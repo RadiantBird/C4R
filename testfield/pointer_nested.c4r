@@ -1,0 +1,9 @@
+int main() {
+    mut int x = 0;
+    mut int y = 40;
+    mut (mut int)* p = &x;
+    (mut (mut int)*)* q = &p;
+    *q = &y;
+    **q = 42;
+    return y;
+}

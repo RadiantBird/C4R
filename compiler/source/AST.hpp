@@ -41,6 +41,8 @@ enum class NodeType {
     FloatingLiteral,
     CharacterLiteral,
     BooleanLiteral,
+    NullLiteral,
+    DeclarationGroup,
     Identifier
 };
 

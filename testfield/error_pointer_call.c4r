@@ -1,0 +1,15 @@
+bool clear((mut int*)* p) {
+    if (p != nullptr) {
+        *p = nullptr;
+    }
+    return true;
+}
+
+int main() {
+    int x = 42;
+    mut int* p = &x;
+    if (p != nullptr && clear(&p)) {
+        return *p;
+    }
+    return 0;
+}

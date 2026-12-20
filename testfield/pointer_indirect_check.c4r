@@ -1,0 +1,12 @@
+int read(int** p) {
+    if (p != nullptr && *p != nullptr) {
+        return **p;
+    }
+    return 0;
+}
+
+int main() {
+    int x = 42;
+    int* p = &x;
+    return read(&p);
+}

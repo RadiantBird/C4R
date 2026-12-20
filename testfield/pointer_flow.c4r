@@ -1,0 +1,13 @@
+int main() {
+    int x = 42;
+    int* empty = if (true) {
+        return nullptr;
+    } else {
+        return nullptr;
+    };
+    Array<int*, 2> pointers = {empty, &x};
+    if (pointers[0] == nullptr && pointers[1] != nullptr) {
+        return *pointers[1];
+    }
+    return 0;
+}

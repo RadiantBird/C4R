@@ -126,10 +126,10 @@ std::vector<Token> Lexer::tokenize() const {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
     };
     const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-    constexpr std::array<std::string_view, 25> keywords = {
+    constexpr std::array<std::string_view, 27> keywords = {
         "bool", "true", "false", "int", "void", "mut", "const", "static",
         "auto", "var", "let", "function", "return", "if", "else", "while",
-        "capture", "namespace", "class", "struct", "enum", "public", "private", "friend", "foe"
+        "capture", "namespace", "class", "struct", "enum", "public", "private", "friend", "foe", "nullptr", "ack"
     };
     const auto is_whitespace = [](char c) {
         return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
@@ -223,12 +223,12 @@ std::vector<Token> Lexer::tokenize() const {
             advance();
             type = ScopeResolution;
         }
-        else if (source_.compare(pos, 2, "&&") == 0) {
+        else if (source_.compare(pos, 2, "&&") == 0 || source_.compare(pos, 2, "->") == 0) {
             advance();
             advance();
             type = Operator;
         }
-        else if (std::string_view("=+-*/%!<>~`").find(c) != std::string_view::npos) {
+        else if (std::string_view("=+-*/%!<>~`&").find(c) != std::string_view::npos) {
             advance();
             if (pos < source_.size() && source_[pos] == '=') {
                 advance();

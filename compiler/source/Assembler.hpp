@@ -18,6 +18,7 @@ private:
     std::string assemblePass(const ASTNode& program);
 
     using ValueType = ScalarKind;
+    enum class Origin { Unknown, Local, Parameter, External };
     struct Value {
         ValueType type;
         std::string operand;
@@ -27,6 +28,11 @@ private:
         const ASTNode* signature = nullptr;
         std::optional<double> floatingConstant = std::nullopt;
         bool temporary = false;
+        bool nonnull = false;
+        Origin origin = Origin::Unknown;
+        const ASTNode* pointsTo = nullptr;
+        bool uncheckedAllowed = false;
+        const ASTNode* lifetime = nullptr;
     };
     struct Variable {
         Value value;
@@ -43,6 +49,9 @@ private:
         std::shared_ptr<TypeInfo> typeInfo;
         std::size_t ownerDepth = 0;
         std::size_t temporaryDepth = 0;
+        Origin origin = Origin::Unknown;
+        bool nonnull = false;
+        const ASTNode* lifetime = nullptr;
     };
     struct FunctionSymbol {
         const ASTNode* function;
@@ -119,6 +128,19 @@ private:
     bool foldingConstants_ = false;
     bool wideConstants_ = false;
     std::unordered_set<std::string> intrinsics_;
+    struct PointerFact {
+        bool nonnull = false;
+        Origin origin = Origin::Unknown;
+        const ASTNode* pointsTo = nullptr;
+        const ASTNode* lifetime = nullptr;
+    };
+    std::unordered_map<const ASTNode*, PointerFact> pointerFacts_;
+    std::unordered_set<std::string> nonnullMemory_;
+    using PointerFacts = std::unordered_map<const ASTNode*, PointerFact>;
+    static PointerFacts mergePointerFacts(const PointerFacts& left, const PointerFacts& right);
+    std::unordered_map<std::string, Origin> addressOrigins_;
+    std::unordered_set<const ASTNode*> addressTaken_;
+    bool acknowledged_ = false;
 
     using Type = std::shared_ptr<TypeInfo>;
     using Substitutions = std::unordered_map<std::string, Type>;
@@ -153,6 +175,13 @@ private:
     void validateGlobalConstant(const ASTNode& node) const;
 
     std::string globalInitializer(const ASTNode& node, const TypeInfo& type, Value* scalar = nullptr);
+    std::string globalPointerInitializer(const ASTNode& node, const TypeInfo& type) const;
+    struct GlobalAddress {
+        std::shared_ptr<TypeInfo> type;
+        std::string operand;
+        bool writable;
+    };
+    GlobalAddress globalAddress(const ASTNode& node) const;
 
     std::string emitGlobal(const ASTNode& node);
 
@@ -186,7 +215,17 @@ private:
         std::string address;
         bool writable;
         const ASTNode* field = nullptr;
+        Origin origin = Origin::Unknown;
+        const ASTNode* declaration = nullptr;
+        const ASTNode* lifetime = nullptr;
     };
+    ElementAddress emitAddress(const ASTNode& node);
+    Value dereference(const ASTNode& node);
+    void refinePointers(const ASTNode& condition, bool truth);
+    bool conditionMayCall(const ASTNode& node) const;
+    std::string pointerPath(const ASTNode& node) const;
+    void applyMemoryFact(const ASTNode& node, Value& value) const;
+    void invalidatePointerFacts();
     ElementAddress emitIndexAddress(const ASTNode& node);
     void initializeArray(const ASTNode& initializer, const TypeInfo& type, const std::string& address);
     std::vector<LexicalScope> snapshotScopes() const;

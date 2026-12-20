@@ -45,6 +45,8 @@ private:
     std::unique_ptr<ASTNode> parseFunction(std::shared_ptr<TypeInfo> type, const Token& name, NodeType kind);
 
     std::shared_ptr<TypeInfo> parseType();
+    std::shared_ptr<TypeInfo> parseTypeAtom();
+    static void appendNode(ASTNode& parent, std::unique_ptr<ASTNode> node);
 
     std::unique_ptr<ASTNode> parseInitializer();
 
@@ -55,6 +57,7 @@ private:
     std::unique_ptr<ASTNode> parseExpression();
 
     std::unique_ptr<ASTNode> parseComparison();
+    std::unique_ptr<ASTNode> parseBitAnd();
 
     std::unique_ptr<ASTNode> parseSum();
 
