@@ -14,6 +14,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -183,7 +184,7 @@ public:
             }
             if ((current().type == Keyword && (current().text == "int" || current().text == "void" || current().text == "mut")) ||
                 (current().type == Identifier && current().text == "Array")) {
-                program->children.push_back(parseDeclaration(true));
+                program->children.push_back(parseDeclaration());
             }
             else {
                 program->children.push_back(parseStatement());
@@ -262,7 +263,7 @@ private:
             consume(Punctuation, ";", "Expected ';'");
             return node;
         }
-        return parseDeclaration(false);
+        return parseDeclaration();
     }
 
     std::unique_ptr<ASTNode> parseBlock() {
@@ -302,7 +303,7 @@ private:
         return node;
     }
 
-    std::unique_ptr<ASTNode> parseDeclaration(bool topLevel) {
+    std::unique_ptr<ASTNode> parseDeclaration() {
         bool isMutable = false;
         if (current().type == Keyword && current().text == "mut") {
             ++position_;
@@ -311,8 +312,8 @@ private:
         auto type = parseType();
         Token name = consume(Identifier, "", "Expected identifier");
         if (current().type == Punctuation && current().text == "(") {
-            if (!topLevel || isMutable) {
-                error("Function definitions must be top-level and cannot be mutable");
+            if (isMutable) {
+                error("Function definitions cannot be mutable");
             }
             auto function = makeNode(NodeType::FunctionDefinition, name);
             function->declaredType = std::move(type);
@@ -516,6 +517,9 @@ public:
         needsTrap_ = false;
         functions_.clear();
         globals_.clear();
+        pendingFunctions_.clear();
+        outerScopes_.clear();
+        nextLocalFunction_ = 0;
         const ASTNode* mainFunction = nullptr;
         for (const auto& node : program.children) {
             if (node->type != NodeType::FunctionDefinition) {
@@ -558,6 +562,11 @@ public:
         if (!mainFunction) {
             ir += emitFunction(program, true);
         }
+        for (std::size_t i = 0; i < pendingFunctions_.size(); ++i) {
+            PendingFunction pending = pendingFunctions_[i];
+            outerScopes_ = std::move(pending.outerScopes);
+            ir += emitFunction(*pending.function, false, pending.symbol);
+        }
         if (needsTrap_) {
             ir += "declare void @llvm.trap()\n";
         }
@@ -583,12 +592,29 @@ private:
         std::optional<ValueType> type;
         std::vector<std::pair<std::string, std::string>> incoming;
     };
+    struct FunctionSymbol {
+        const ASTNode* function;
+        std::string symbol;
+    };
+    struct LexicalScope {
+        std::unordered_map<std::string, FunctionSymbol> functions;
+        std::unordered_set<std::string> variables;
+    };
+    struct PendingFunction {
+        const ASTNode* function;
+        std::string symbol;
+        std::vector<LexicalScope> outerScopes;
+    };
     std::ostringstream output_;
     std::ostringstream allocations_;
     std::vector<std::unordered_map<std::string, Variable>> scopes_;
     std::vector<ValueScope> values_;
     std::unordered_map<std::string, const ASTNode*> functions_;
     std::unordered_map<std::string, Variable> globals_;
+    std::vector<std::unordered_map<std::string, FunctionSymbol>> localFunctions_;
+    std::vector<LexicalScope> outerScopes_;
+    std::vector<PendingFunction> pendingFunctions_;
+    std::size_t nextLocalFunction_ = 0;
     std::size_t nextRegister_ = 0;
     std::size_t nextBlock_ = 0;
     std::string currentBlock_;
@@ -596,19 +622,21 @@ private:
     bool needsTrap_ = false;
     bool unreachableEvaluation_ = false;
 
-    std::string emitFunction(const ASTNode& function, bool entryPoint) {
+    std::string emitFunction(const ASTNode& function, bool entryPoint, const std::string& localSymbol = "") {
         output_.str("");
         output_.clear();
         allocations_.str("");
         allocations_.clear();
         unreachableEvaluation_ = false;
         scopes_.clear();
+        localFunctions_.clear();
         values_.clear();
         nextRegister_ = 0;
         nextBlock_ = 0;
         terminated_ = false;
         currentBlock_ = "entry";
         scopes_.emplace_back();
+        localFunctions_.emplace_back();
         ValueType returnType = ValueType::Int;
         if (!entryPoint && function.declaredType->isVoid) {
             returnType = ValueType::Void;
@@ -618,6 +646,9 @@ private:
         std::string parameters;
         if (function.type == NodeType::FunctionDefinition) {
             name = function.token.text;
+            if (!localSymbol.empty()) {
+                name = localSymbol;
+            }
             for (std::size_t i = 0; i + 1 < function.children.size(); ++i) {
                 const auto& parameter = *function.children[i];
                 if (scopes_.back().contains(parameter.token.text)) {
@@ -661,7 +692,11 @@ private:
         if (returnType == ValueType::Void) {
             resultType = "void";
         }
-        return "define " + resultType + " @" + name + "(" + parameters + ") {\nentry:\n" +
+        std::string linkage;
+        if (!localSymbol.empty()) {
+            linkage = "internal ";
+        }
+        return "define " + linkage + resultType + " @" + name + "(" + parameters + ") {\nentry:\n" +
             allocations_.str() + output_.str() + "}\n";
     }
 
@@ -729,36 +764,67 @@ private:
         output_ << "    br label %" << destination << "\n";
         terminated_ = true;
     }
-    Variable findVariable(const Token& token) const {
-        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-            auto found = it->find(token.text);
-            if (found != it->end()) {
-                return found->second;
+    enum class BindingKind { Missing, Variable, OuterVariable, Function };
+    struct Binding {
+        BindingKind kind = BindingKind::Missing;
+        const Variable* variable = nullptr;
+        FunctionSymbol function{nullptr, ""};
+    };
+    Binding resolveName(const std::string& name) const {
+        for (std::size_t i = scopes_.size(); i > 0; --i) {
+            auto variable = scopes_[i - 1].find(name);
+            if (variable != scopes_[i - 1].end()) {
+                return {BindingKind::Variable, &variable->second};
+            }
+            auto function = localFunctions_[i - 1].find(name);
+            if (function != localFunctions_[i - 1].end()) {
+                return {BindingKind::Function, nullptr, function->second};
             }
         }
-        auto global = globals_.find(token.text);
+        for (auto it = outerScopes_.rbegin(); it != outerScopes_.rend(); ++it) {
+            if (it->variables.contains(name)) {
+                return {BindingKind::OuterVariable};
+            }
+            auto function = it->functions.find(name);
+            if (function != it->functions.end()) {
+                return {BindingKind::Function, nullptr, function->second};
+            }
+        }
+        auto global = globals_.find(name);
         if (global != globals_.end()) {
-            return global->second;
+            return {BindingKind::Variable, &global->second};
         }
-        throw error(token, "Undeclared identifier '" + token.text + "'");
+        auto function = functions_.find(name);
+        if (function != functions_.end()) {
+            return {BindingKind::Function, nullptr, {function->second, name}};
+        }
+        return {};
     }
-    bool hasVariable(const std::string& name) const {
-        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-            if (it->contains(name)) {
-                return true;
-            }
+    [[noreturn]] void captureError(const Token& token) const {
+        throw std::runtime_error("Error: Accessing outer variable '" + token.text + "' requires an explicit capture.");
+    }
+    Variable findVariable(const Token& token) const {
+        Binding binding = resolveName(token.text);
+        if (binding.kind == BindingKind::OuterVariable) {
+            captureError(token);
         }
-        return globals_.contains(name);
+        if (binding.kind == BindingKind::Variable) {
+            return *binding.variable;
+        }
+        throw error(token, "Undeclared variable '" + token.text + "'");
     }
     Value emitCall(const Token& token, const std::vector<std::unique_ptr<ASTNode>>& arguments) {
-        if (hasVariable(token.text)) {
+        Binding binding = resolveName(token.text);
+        if (binding.kind == BindingKind::OuterVariable) {
+            captureError(token);
+        }
+        if (binding.kind == BindingKind::Variable) {
             throw error(token, "Variable is not callable");
         }
-        auto found = functions_.find(token.text);
-        if (found == functions_.end()) {
+        if (binding.kind != BindingKind::Function) {
             throw error(token, "Undefined function '" + token.text + "'");
         }
-        const ASTNode& function = *found->second;
+        const ASTNode& function = *binding.function.function;
         if (arguments.size() + 1 != function.children.size()) {
             throw error(token, "Function argument count mismatch");
         }
@@ -774,11 +840,11 @@ private:
             parameters += "i32 " + value.operand;
         }
         if (function.declaredType->isVoid) {
-            output_ << "    call void @" << token.text << "(" << parameters << ")\n";
+            output_ << "    call void @" << binding.function.symbol << "(" << parameters << ")\n";
             return {ValueType::Void, ""};
         }
         std::string result = registerName();
-        output_ << "    " << result << " = call i32 @" << token.text << "(" << parameters << ")\n";
+        output_ << "    " << result << " = call i32 @" << binding.function.symbol << "(" << parameters << ")\n";
         return {ValueType::Int, result};
     }
     Value readVariable(const Variable& variable) {
@@ -861,15 +927,47 @@ private:
     }
     void emitStatements(const ASTNode& node) {
         for (const auto& child : node.children) {
-            if (terminated_) {
-                break;
+            if (child->type != NodeType::FunctionDefinition) {
+                continue;
             }
-            emitStatement(*child);
+            if (scopes_.back().contains(child->token.text) || localFunctions_.back().contains(child->token.text)) {
+                throw error(child->token, "Duplicate declaration");
+            }
+            if (child->declaredType->element) {
+                throw error(child->token, "Array function return types are not supported");
+            }
+            for (std::size_t i = 0; i + 1 < child->children.size(); ++i) {
+                const auto& parameter = *child->children[i];
+                if (parameter.declaredType->isVoid || parameter.declaredType->element) {
+                    throw error(parameter.token, "Invalid parameter type");
+                }
+            }
+            std::string symbol = "c4r.local." + std::to_string(nextLocalFunction_++);
+            localFunctions_.back().emplace(child->token.text, FunctionSymbol{child.get(), std::move(symbol)});
+        }
+        for (const auto& child : node.children) {
+            if (child->type == NodeType::FunctionDefinition) {
+                std::vector<LexicalScope> outer = outerScopes_;
+                for (std::size_t i = 0; i < scopes_.size(); ++i) {
+                    LexicalScope scope;
+                    scope.functions = localFunctions_[i];
+                    for (const auto& variable : scopes_[i]) {
+                        scope.variables.insert(variable.first);
+                    }
+                    outer.push_back(std::move(scope));
+                }
+                pendingFunctions_.push_back({child.get(), localFunctions_.back().at(child->token.text).symbol, std::move(outer)});
+            }
+            else if (!terminated_) {
+                emitStatement(*child);
+            }
         }
     }
     void emitBlock(const ASTNode& node) {
         scopes_.emplace_back();
+        localFunctions_.emplace_back();
         emitStatements(node);
+        localFunctions_.pop_back();
         scopes_.pop_back();
     }
     void emitStatement(const ASTNode& node) {
@@ -877,7 +975,7 @@ private:
             emitBlock(node);
         }
         else if (node.type == NodeType::VariableDeclaration) {
-            if (scopes_.back().contains(node.token.text)) {
+            if (scopes_.back().contains(node.token.text) || localFunctions_.back().contains(node.token.text)) {
                 throw error(node.token, "Duplicate declaration '" + node.token.text + "'");
             }
             if (node.declaredType->element) {
@@ -1085,10 +1183,14 @@ private:
             return {ValueType::Int, node.token.text, value};
         }
         if (node.type == NodeType::Identifier) {
-            if (hasVariable(node.token.text)) {
-                return readVariable(findVariable(node.token));
+            Binding binding = resolveName(node.token.text);
+            if (binding.kind == BindingKind::OuterVariable) {
+                captureError(node.token);
             }
-            if (functions_.contains(node.token.text)) {
+            if (binding.kind == BindingKind::Variable) {
+                return readVariable(*binding.variable);
+            }
+            if (binding.kind == BindingKind::Function) {
                 return emitCall(node.token, node.children);
             }
             throw error(node.token, "Undeclared identifier '" + node.token.text + "'");

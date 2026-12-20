@@ -1,0 +1,13 @@
+int a() {
+    int value() {
+        return 10;
+    }
+    return value();
+}
+int b() {
+    int value() {
+        return 20;
+    }
+    return value();
+}
+return a() + b();
