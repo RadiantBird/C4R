@@ -167,14 +167,91 @@ enum class NodeType {
     Identifier
 };
 
+enum class ScalarKind {
+    Int32, Int = Int32, Int8, Int16, Int64, UInt8, UInt16, UInt32, UInt64, Float, Double, Bool, Void, Array, Function
+};
+
+struct TypeInfo;
+
+struct ScalarType {
+    ScalarKind kind;
+    std::string_view name;
+    std::string_view llvm;
+    unsigned bits;
+    bool isSigned;
+    bool isFloating;
+};
+
+class TypeHandler {
+public:
+    static std::string identity(const TypeInfo& type);
+    static bool equal(const TypeInfo& left, const TypeInfo& right) {
+        return identity(left) == identity(right);
+    }
+
+    static const ScalarType& get(ScalarKind kind) {
+        for (const auto& type : types_) {
+            if (type.kind == kind) {
+                return type;
+            }
+        }
+        throw std::logic_error("Unknown scalar type");
+    }
+
+    static std::optional<ScalarKind> find(std::string_view name) {
+        if (name == "int") {
+            return ScalarKind::Int32;
+        }
+        for (const auto& type : types_) {
+            if (type.name == name) {
+                return type.kind;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    static constexpr std::array<ScalarType, 12> types_ = {{
+        {ScalarKind::Int32, "int32", "i32", 32, true, false},
+        {ScalarKind::Int8, "int8", "i8", 8, true, false},
+        {ScalarKind::Int16, "int16", "i16", 16, true, false},
+        {ScalarKind::Int64, "int64", "i64", 64, true, false},
+        {ScalarKind::UInt8, "uint8", "i8", 8, false, false},
+        {ScalarKind::UInt16, "uint16", "i16", 16, false, false},
+        {ScalarKind::UInt32, "uint32", "i32", 32, false, false},
+        {ScalarKind::UInt64, "uint64", "i64", 64, false, false},
+        {ScalarKind::Float, "float", "float", 32, true, true},
+        {ScalarKind::Double, "double", "double", 64, true, true},
+        {ScalarKind::Bool, "bool", "i1", 1, false, false},
+        {ScalarKind::Void, "void", "void", 0, false, false}
+    }};
+};
+
 struct TypeInfo {
     std::shared_ptr<TypeInfo> element;
     std::size_t length = 0;
     bool isVoid = false;
     bool isFunction = false;
     bool isBool = false;
+    ScalarKind scalar = ScalarKind::Int32;
     std::string parameterName;
 };
+
+std::string TypeHandler::identity(const TypeInfo& type) {
+    if (type.element) {
+        return "Array<" + identity(*type.element) + "," + std::to_string(type.length) + ">";
+    }
+    if (!type.parameterName.empty()) {
+        return type.parameterName;
+    }
+    if (type.isVoid) {
+        return "void";
+    }
+    if (type.isBool) {
+        return "bool";
+    }
+    return std::string(get(type.scalar).name);
+}
 
 struct ASTNode {
     NodeType type;
@@ -425,9 +502,11 @@ private:
             type->isVoid = true;
             return type;
         }
-        if (current().text == "int" || current().text == "bool") {
+        auto scalar = TypeHandler::find(current().text);
+        if (scalar && (*scalar == ScalarKind::Int32 || *scalar == ScalarKind::Bool)) {
             auto type = std::make_shared<TypeInfo>();
-            type->isBool = current().text == "bool";
+            type->scalar = *scalar;
+            type->isBool = *scalar == ScalarKind::Bool;
             ++position_;
             return type;
         }
@@ -698,7 +777,7 @@ private:
         return ir;
     }
 
-    enum class ValueType { Int, Bool, Array, Void, Function };
+    using ValueType = ScalarKind;
     struct Value {
         ValueType type;
         std::string operand;
@@ -836,7 +915,7 @@ private:
     void inferType(const TypeInfo& formal, const Type& actual, Substitutions& bindings, const Token& token) const {
         if (!formal.parameterName.empty()) {
             auto [it, inserted] = bindings.emplace(formal.parameterName, actual);
-            if (!inserted && llvmType(*it->second) != llvmType(*actual)) {
+            if (!inserted && !TypeHandler::equal(*it->second, *actual)) {
                 throw error(token, "Conflicting types for '" + formal.parameterName + "'");
             }
             return;
@@ -844,7 +923,7 @@ private:
         if (formal.element && actual->element && formal.length == actual->length) {
             inferType(*formal.element, actual->element, bindings, token);
         }
-        else if (llvmType(formal) != llvmType(*actual)) {
+        else if (!TypeHandler::equal(formal, *actual)) {
             throw error(token, "Function argument type mismatch");
         }
     }
@@ -875,7 +954,7 @@ private:
             if (!bindings.contains(parameter.text)) {
                 throw error(token, "Cannot infer type parameter '" + parameter.text + "'");
             }
-            key += llvmType(*bindings.at(parameter.text)) + ";";
+            key += TypeHandler::identity(*bindings.at(parameter.text)) + ";";
         }
         auto& instance = instances_[&definition][key];
         if (!instance.body) {
@@ -1237,7 +1316,7 @@ private:
         for (std::size_t i = 0; i < arguments.size(); ++i) {
             const Value& value = actual[i];
             const auto& expected = *function.children[i]->declaredType;
-            if (value.type != valueType(expected) || (expected.element && llvmType(expected) != llvmType(*value.arrayType))) {
+            if (value.type != valueType(expected) || (expected.element && !TypeHandler::equal(expected, *value.arrayType))) {
                 throw error(arguments[i]->token, "Function argument type mismatch");
             }
             if (!parameters.empty()) {
@@ -1292,16 +1371,10 @@ private:
         if (type.isBool) {
             return ValueType::Bool;
         }
-        return ValueType::Int;
+        return type.scalar;
     }
     static std::string scalarType(ValueType type) {
-        if (type == ValueType::Bool) {
-            return "i1";
-        }
-        if (type == ValueType::Void) {
-            return "void";
-        }
-        return "i32";
+        return std::string(TypeHandler::get(type).llvm);
     }
     std::string llvmType(const TypeInfo& type) const {
         if (!type.element) {
@@ -1349,7 +1422,7 @@ private:
     void initializeArray(const ASTNode& initializer, const TypeInfo& type, const std::string& address) {
         if (initializer.type != NodeType::ArrayInitializer) {
             Value source = emitExpression(initializer);
-            if (source.type != ValueType::Array || llvmType(*source.arrayType) != llvmType(type)) {
+            if (source.type != ValueType::Array || !TypeHandler::equal(*source.arrayType, type)) {
                 throw error(initializer.token, "Array initializer type mismatch");
             }
             auto copy = loadAggregate(source);
@@ -1409,13 +1482,13 @@ private:
         return symbol;
     }
     bool sameSignature(const ASTNode& left, const ASTNode& right) const {
-        if (llvmType(*left.declaredType) != llvmType(*right.declaredType) || left.children.size() != right.children.size()) {
+        if (!TypeHandler::equal(*left.declaredType, *right.declaredType) || left.children.size() != right.children.size()) {
             return false;
         }
         for (std::size_t i = 0; i + 1 < left.children.size(); ++i) {
             const auto& a = *left.children[i]->declaredType;
             const auto& b = *right.children[i]->declaredType;
-            if (llvmType(a) != llvmType(b)) {
+            if (!TypeHandler::equal(a, b)) {
                 return false;
             }
         }
@@ -1668,7 +1741,7 @@ private:
             }
             scope.type = value.type;
             if (value.type == ValueType::Array) {
-                if (!scope.target.empty() || llvmType(*value.arrayType) != llvmType(*currentFunction_->declaredType)) {
+                if (!scope.target.empty() || !TypeHandler::equal(*value.arrayType, *currentFunction_->declaredType)) {
                     throw error(node.token, "Array return type mismatch");
                 }
                 auto result = loadAggregate(value);
