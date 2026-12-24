@@ -43,6 +43,8 @@ private:
     std::unique_ptr<ASTNode> parseBlock();
 
     std::unique_ptr<ASTNode> parseIf(bool expression);
+    std::unique_ptr<ASTNode> parseStaticIf();
+    bool nextIsStaticIf() const;
 
     std::unique_ptr<ASTNode> parseDeclaration(bool field = false);
 

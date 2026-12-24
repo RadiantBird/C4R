@@ -5,9 +5,14 @@
 
 namespace c4r {
 
+struct PreprocessResult {
+    std::string source;
+    bool noStd = false;
+};
+
 class PreProcessor {
 public:
-    std::string process(std::string_view source, std::string sourcePath) const;
+    PreprocessResult process(std::string_view source, std::string sourcePath) const;
 };
 
 } // namespace c4r

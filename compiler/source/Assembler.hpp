@@ -129,6 +129,7 @@ private:
     bool needsTrap_ = false;
     bool unreachableEvaluation_ = false;
     bool foldingConstants_ = false;
+    bool standardDisabled_ = false;
     bool wideConstants_ = false;
     std::unordered_set<std::string> intrinsics_;
     struct PointerFact {
@@ -240,6 +241,9 @@ private:
     void emitBlock(const ASTNode& node);
     void emitStatement(const ASTNode& node);
     Value emitIf(const ASTNode& node, bool expression, std::optional<ValueType> expected = std::nullopt);
+    void emitStaticIf(const ASTNode& node);
+    void requireStandard(const Token& token, const std::string& feature) const;
+    std::string diagnosticMessage(const ASTNode& call) const;
     static std::string floatingOperand(double value, ValueType type);
     Value numericLiteral(const Token& token, std::optional<ValueType> expected, bool negative = false);
     std::optional<ValueType> numericHint(const ASTNode& node) const;

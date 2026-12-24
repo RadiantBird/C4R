@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -433,6 +434,16 @@ void Assembler::resolveTypes(const ASTNode& node, NamespaceScope& scope, std::un
     }
     for (const auto& parameter : node.typeParameters) { parameters.insert(parameter.text); }
     resolveType(node.declaredType, *current, parameters, node.token);
+    if (node.noStd && node.declaredType && node.declaredType->isList) {
+        std::string feature = "List";
+        const TypeInfo& type = *node.declaredType;
+        const bool stringType = type.element && type.element->isList && type.element->element &&
+            !type.element->element->element && type.element->element->scalar == ValueType::Int8;
+        if (stringType) {
+            feature = "string";
+        }
+        throw error(node.token, "'" + feature + "' is not available under #pragma NO_STD");
+    }
     for (const auto& type : node.typeArguments) { resolveType(type, *current, parameters, node.token); }
     if (node.receiver) { resolveTypes(*node.receiver, *current, parameters); }
     for (const auto& child : node.children) { resolveTypes(*child, *current, parameters); }
@@ -993,6 +1004,7 @@ std::unique_ptr<ASTNode> Assembler::specialize(const ASTNode& node, const Substi
     copy->mutableVariable = node.mutableVariable;
     copy->constantVariable = node.constantVariable;
     copy->qualifiers = node.qualifiers;
+    copy->noStd = node.noStd;
     if (node.receiver) { copy->receiver = specialize(*node.receiver, bindings); }
     copy->declaredType = substitute(node.declaredType, bindings);
     copy->typeParameters = node.typeParameters;
@@ -1153,6 +1165,7 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
     currentBlock_ = "entry";
     currentFunction_ = &function;
     currentFunctionIsLocal_ = !localSymbol.empty() && !currentObject_;
+    standardDisabled_ = function.noStd;
     capturePointers_.clear();
     explicitCaptures_.clear();
     scopes_.emplace_back();
@@ -1388,6 +1401,7 @@ std::string Assembler::globalInitializer(const ASTNode& node, const TypeInfo& ty
 }
 
 std::string Assembler::emitGlobal(const ASTNode& node) {
+    standardDisabled_ = node.noStd;
     const std::string& symbol = irNames_.at(&node);
     std::string name = "@" + symbol;
     Type pointerType = node.declaredType;
@@ -1712,6 +1726,7 @@ void Assembler::emitPrintValue(const ASTNode& node) {
 }
 
 Assembler::Value Assembler::emitInput(const ASTNode& node, std::optional<ValueType> expected) {
+    requireStandard(node.token, "input");
     if (!expected) { throw error(node.token, "input requires an expected type"); }
     if (node.children.size() > 1) { throw error(node.token, "input accepts at most one prompt"); }
     if (!node.children.empty()) {
@@ -1777,6 +1792,7 @@ Assembler::Value Assembler::emitInput(const ASTNode& node, std::optional<ValueTy
 Assembler::Value Assembler::emitMethodCall(const ASTNode& node) {
     Value object = emitExpression(*node.receiver);
     if (object.type == ValueType::Array && object.arrayType && object.arrayType->isList) {
+        requireStandard(node.token, "List");
         bool mutating = node.token.text == "push" || node.token.text == "pop" || node.token.text == "remove";
         if (mutating && !object.writable) {
             throw error(node.token, "Mutating List method requires a mutable variable");
@@ -1922,7 +1938,24 @@ std::string Assembler::captureAddress(const ASTNode* declaration, const Token& t
 Assembler::Value Assembler::emitCall(const ASTNode& call) {
     const auto& token = call.token;
     const auto& arguments = call.children;
+    if ((token.text == "error" || token.text == "warning") && call.qualifiers.empty()) {
+        requireStandard(token, token.text);
+        const std::string message = diagnosticMessage(call);
+        if (token.text == "error") {
+            throw error(token, message);
+        }
+        if (!analysisPass_) {
+            std::string location;
+            if (!token.sourcePath.empty()) {
+                location = token.sourcePath + ":";
+            }
+            location += std::to_string(token.line) + ":" + std::to_string(token.column);
+            std::cerr << "warning: " << message << " at " << location << '\n';
+        }
+        return {ValueType::Void, ""};
+    }
     if (token.text == "print" && call.qualifiers.empty()) {
+        requireStandard(token, "print");
         if (arguments.size() != 1) { throw error(token, "print expects one argument"); }
         emitPrintValue(*arguments[0]);
         return {ValueType::Void, ""};
@@ -3151,6 +3184,9 @@ void Assembler::emitStatement(const ASTNode& node) {
     else if (node.type == NodeType::IfStatement) {
         emitIf(node, false);
     }
+    else if (node.type == NodeType::StaticIf) {
+        emitStaticIf(node);
+    }
     else if (node.type == NodeType::ExpressionStatement) {
         emitExpression(*node.children[0]);
     }
@@ -3259,6 +3295,63 @@ Assembler::Value Assembler::emitIf(const ASTNode& node, bool expression, std::op
         terminated_ = true;
     }
     return {ValueType::Int, "0"};
+}
+
+void Assembler::emitStaticIf(const ASTNode& node) {
+    bool previousFolding = foldingConstants_;
+    bool previousWide = wideConstants_;
+    foldingConstants_ = true;
+    wideConstants_ = true;
+    Value condition = emitExpression(*node.children[0]);
+    foldingConstants_ = previousFolding;
+    wideConstants_ = previousWide;
+    if (condition.type != ValueType::Bool || !condition.constant) {
+        throw error(node.token, "Static if condition must be a compile-time bool");
+    }
+    const bool taken = *condition.constant != 0;
+    if (taken) {
+        emitBlock(*node.children[1]);
+        return;
+    }
+    if (node.children.size() < 3) {
+        return;
+    }
+    const ASTNode& otherwise = *node.children[2];
+    if (otherwise.type == NodeType::StaticIf) {
+        emitStaticIf(otherwise);
+        return;
+    }
+    emitBlock(otherwise);
+}
+
+void Assembler::requireStandard(const Token& token, const std::string& feature) const {
+    if (standardDisabled_) {
+        throw error(token, "'" + feature + "' is not available under #pragma NO_STD");
+    }
+}
+
+std::string Assembler::diagnosticMessage(const ASTNode& call) const {
+    if (call.children.size() != 1) {
+        throw error(call.token, call.token.text + " expects one argument");
+    }
+    const ASTNode& argument = *call.children[0];
+    if (argument.type != NodeType::StringLiteral && argument.type != NodeType::CStringLiteral) {
+        throw error(call.token, call.token.text + " requires a string literal");
+    }
+    TokenType type = String;
+    if (argument.type == NodeType::CStringLiteral) {
+        type = CString;
+    }
+    try {
+        std::string message = decodeString(argument.token.text, type);
+        if (argument.type == NodeType::CStringLiteral && !message.empty()) {
+            message.pop_back();
+        }
+        return message;
+    }
+    catch (const std::runtime_error& exception) {
+        throw error(argument.token, exception.what());
+    }
 }
 
 std::string Assembler::floatingOperand(double value, ValueType type) {
@@ -3385,6 +3478,7 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
         }
         bool listCharacter = !expected || *expected == ValueType::Array;
         if (listCharacter) {
+            requireStandard(node.token, "string");
             std::string bytes;
             try { bytes = encodeUtf8Codepoint(code); }
             catch (const std::runtime_error& exception) { throw error(node.token, exception.what()); }
@@ -3417,6 +3511,7 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
         return {type, value.str(), value};
     }
     if (node.type == NodeType::StringLiteral) {
+        requireStandard(node.token, "string");
         std::string bytes;
         try { bytes = decodeString(node.token.text, String); }
         catch (const std::runtime_error& exception) { throw error(node.token, exception.what()); }
@@ -3471,6 +3566,7 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
         return value;
     }
     if (node.type == NodeType::FormatStringLiteral) {
+        requireStandard(node.token, "string");
         auto element = std::make_shared<TypeInfo>();
         element->element = std::make_shared<TypeInfo>();
         element->element->scalar = ValueType::Int8;

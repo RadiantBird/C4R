@@ -405,6 +405,9 @@ std::unique_ptr<ASTNode> Parser::parseStatement() {
         return node;
     }
     if (current().type == Keyword && current().text == "if") {
+        if (nextIsStaticIf()) {
+            return parseStaticIf();
+        }
         return parseIf(false);
     }
     if (current().type == Keyword && current().text == "return") {
@@ -520,6 +523,33 @@ std::unique_ptr<ASTNode> Parser::parseBlock() {
         appendNode(*node, parseStatement());
     }
     consume(Punctuation, "}", "Expected '}'");
+    return node;
+}
+
+bool Parser::nextIsStaticIf() const {
+    return position_ + 1 < tokens_.size() && tokens_[position_ + 1].text == "const";
+}
+
+std::unique_ptr<ASTNode> Parser::parseStaticIf() {
+    Token token = consume(Keyword, "if", "Expected 'if'");
+    consume(Keyword, "const", "Expected 'const'");
+    auto node = makeNode(NodeType::StaticIf, token);
+    consume(Punctuation, "(", "Expected '('");
+    node->children.push_back(parseExpression());
+    consume(Punctuation, ")", "Expected ')'");
+    node->children.push_back(parseBlock());
+    if (current().type == Keyword && current().text == "else") {
+        ++position_;
+        if (current().type == Keyword && current().text == "if") {
+            if (!nextIsStaticIf()) {
+                error("Static if else must use if const");
+            }
+            node->children.push_back(parseStaticIf());
+        }
+        else {
+            node->children.push_back(parseBlock());
+        }
+    }
     return node;
 }
 
@@ -982,6 +1012,9 @@ std::unique_ptr<ASTNode> Parser::parsePrimary() {
         return parseFunction(std::move(type), name, NodeType::FunctionExpression);
     }
     if (current().type == Keyword && current().text == "if") {
+        if (nextIsStaticIf()) {
+            error("Static if is a statement");
+        }
         return parseIf(true);
     }
     if (current().type == Integer) {

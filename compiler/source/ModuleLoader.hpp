@@ -25,6 +25,7 @@ private:
         std::filesystem::path path;
         std::vector<Token> tokens;
         std::vector<std::string> imports;
+        bool noStd = false;
     };
 
     std::filesystem::path compilerPath_;
@@ -43,6 +44,7 @@ private:
                                                  const std::filesystem::path& relative);
     static void collectTypeNames(const std::vector<Token>& tokens, std::vector<std::string>& names);
     static bool declarationOnly(const ASTNode& module);
+    static void markNoStd(ASTNode& node, bool noStd);
 };
 
 } // namespace c4r

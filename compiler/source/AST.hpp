@@ -33,6 +33,7 @@ enum class NodeType {
     WhileStatement,
     Block,
     IfStatement,
+    StaticIf,
     IfExpression,
     Return,
     UnaryExpression,
@@ -67,6 +68,7 @@ struct ASTNode {
     AccessLevel access = AccessLevel::Default;
     bool functionEnum = false;
     bool externalC = false;
+    bool noStd = false;
     std::unique_ptr<ASTNode> receiver;
 };
 

@@ -26,6 +26,7 @@ Compilation ModuleLoader::load(const std::filesystem::path& sourcePath) {
     compilation.modules.reserve(files_.size());
     for (std::size_t i = 0; i < files_.size(); ++i) {
         compilation.modules.push_back(parseFile(files_[i]));
+        markNoStd(*compilation.modules.back(), files_[i].noStd);
         const bool entry = files_[i].path == canonicalPath(sourcePath);
         if (entry) {
             compilation.entry = i;
@@ -51,8 +52,9 @@ void ModuleLoader::discover(const std::filesystem::path& path) {
     SourceFile file;
     file.path = canonical;
     PreProcessor preprocessor;
-    const std::string source = preprocessor.process(readSource(canonical), canonical.string());
-    Lexer lexer(source, canonical.string());
+    const PreprocessResult processed = preprocessor.process(readSource(canonical), canonical.string());
+    file.noStd = processed.noStd;
+    Lexer lexer(processed.source, canonical.string());
     file.tokens = lexer.tokenize();
     collectTypeNames(file.tokens, typeNames_);
     file.imports = Parser::importedPaths(file.tokens);
@@ -179,6 +181,16 @@ void ModuleLoader::collectTypeNames(const std::vector<Token>& tokens, std::vecto
         if (typeDeclaration && tokens[i + 1].type == Identifier) {
             names.push_back(tokens[i + 1].text);
         }
+    }
+}
+
+void ModuleLoader::markNoStd(ASTNode& node, bool noStd) {
+    node.noStd = noStd;
+    if (node.receiver) {
+        markNoStd(*node.receiver, noStd);
+    }
+    for (auto& child : node.children) {
+        markNoStd(*child, noStd);
     }
 }
 

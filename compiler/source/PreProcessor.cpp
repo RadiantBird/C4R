@@ -31,6 +31,10 @@ public:
         return expandSource();
     }
 
+    bool noStd() const {
+        return noStd_;
+    }
+
 private:
     std::string_view source_;
     std::string sourcePath_;
@@ -39,6 +43,7 @@ private:
     std::size_t column_ = 1;
     std::unordered_map<std::string, Macro> macros_;
     std::unordered_set<std::string> expanding_;
+    bool noStd_ = false;
 
     void reset(std::string_view source) {
         source_ = source;
@@ -208,7 +213,7 @@ private:
                 const std::size_t indentStart = position_;
                 skipHorizontalSpace();
                 if (peek() == '#') {
-                    parseDirective();
+                    output += parseDirective();
                     output.push_back('\n');
                     lineStart = true;
                     continue;
@@ -252,7 +257,36 @@ private:
         return output;
     }
 
-    void parseDirective() {
+    void finishDirective(const std::string& unexpectedMessage) {
+        skipHorizontalSpace();
+        if (peek() == '/' && peek(1) == '/') {
+            while (!atEnd() && !isNewline(peek())) {
+                advance();
+            }
+        }
+        if (!atEnd() && !isNewline(peek())) {
+            error(unexpectedMessage);
+        }
+        if (!atEnd()) {
+            advance();
+        }
+    }
+
+    std::string readDiagnosticLiteral() {
+        skipHorizontalSpace();
+        std::string literal;
+        if (peek() == 'c' && peek(1) == '"') {
+            literal.push_back('c');
+            advance();
+        }
+        if (peek() != '"') {
+            error("Expected string literal");
+        }
+        copyQuoted(literal, '"');
+        return literal;
+    }
+
+    std::string parseDirective() {
         const std::size_t startLine = line_;
         const std::size_t startColumn = column_;
         advance();
@@ -261,22 +295,34 @@ private:
             errorAt("Expected preprocessor directive", startLine, startColumn);
         }
         const std::string directive = readIdentifier();
-        if (directive != "define") {
-            errorAt("Unsupported preprocessor directive '#" + directive + "'", startLine, startColumn);
+        if (directive == "define") {
+            parseDefine(startLine, startColumn);
+            finishDirective("Unexpected text after macro definition");
+            return "";
         }
-        parseDefine(startLine, startColumn);
-        skipHorizontalSpace();
-        if (peek() == '/' && peek(1) == '/') {
-            while (!atEnd() && !isNewline(peek())) {
+        if (directive == "pragma") {
+            skipHorizontalSpace();
+            if (!isIdentifierStart(peek())) {
+                error("Expected pragma name");
+            }
+            const std::string pragma = readIdentifier();
+            if (pragma != "NO_STD") {
+                errorAt("Unknown pragma '" + pragma + "'", startLine, startColumn);
+            }
+            noStd_ = true;
+            finishDirective("Unexpected text after pragma");
+            return "";
+        }
+        if (directive == "error" || directive == "warning") {
+            const std::string literal = readDiagnosticLiteral();
+            skipHorizontalSpace();
+            if (peek() == ';') {
                 advance();
             }
+            finishDirective("Unexpected text after diagnostic directive");
+            return directive + "(" + literal + ");";
         }
-        if (!atEnd() && !isNewline(peek())) {
-            error("Unexpected text after macro definition");
-        }
-        if (!atEnd()) {
-            advance();
-        }
+        errorAt("Unsupported preprocessor directive '#" + directive + "'", startLine, startColumn);
     }
 
     void parseDefine(std::size_t startLine, std::size_t startColumn) {
@@ -685,9 +731,12 @@ private:
 
 } // namespace
 
-std::string PreProcessor::process(std::string_view source, std::string sourcePath) const {
+PreprocessResult PreProcessor::process(std::string_view source, std::string sourcePath) const {
     Processor processor(source, std::move(sourcePath));
-    return processor.run();
+    PreprocessResult result;
+    result.source = processor.run();
+    result.noStd = processor.noStd();
+    return result;
 }
 
 } // namespace c4r
