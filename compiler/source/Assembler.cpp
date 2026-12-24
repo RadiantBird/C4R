@@ -38,7 +38,56 @@ static BigInteger bitwiseAnd(const BigInteger& left, const BigInteger& right, co
     return result;
 }
 
-std::string Assembler::assemble(const ASTNode& program) {
+static std::vector<std::uint32_t> decodeUtf8Codepoints(std::string_view bytes) {
+    std::vector<std::uint32_t> codepoints;
+    for (std::size_t position = 0; position < bytes.size();) {
+        unsigned char first = static_cast<unsigned char>(bytes[position]);
+        std::size_t count = 0;
+        std::uint32_t value = 0;
+        if (first <= 0x7F) { count = 1; value = first; }
+        else if (first >= 0xC2 && first <= 0xDF) { count = 2; value = first & 0x1F; }
+        else if (first >= 0xE0 && first <= 0xEF) { count = 3; value = first & 0x0F; }
+        else if (first >= 0xF0 && first <= 0xF4) { count = 4; value = first & 0x07; }
+        else { throw std::runtime_error("Invalid UTF-8 string literal"); }
+        if (position + count > bytes.size()) { throw std::runtime_error("Invalid UTF-8 string literal"); }
+        for (std::size_t i = 1; i < count; ++i) {
+            unsigned char next = static_cast<unsigned char>(bytes[position + i]);
+            if ((next & 0xC0) != 0x80) { throw std::runtime_error("Invalid UTF-8 string literal"); }
+            value = (value << 6) | (next & 0x3F);
+        }
+        if ((count == 2 && value < 0x80) || (count == 3 && value < 0x800) || (count == 4 && value < 0x10000) ||
+            (value >= 0xD800 && value <= 0xDFFF) || value > 0x10FFFF) {
+            throw std::runtime_error("Invalid UTF-8 string literal");
+        }
+        codepoints.push_back(value);
+        position += count;
+    }
+    return codepoints;
+}
+
+static std::string encodeUtf8Codepoint(std::uint32_t value) {
+    std::string result;
+    if (value <= 0x7F) { result.push_back(static_cast<char>(value)); }
+    else if (value <= 0x7FF) {
+        result.push_back(static_cast<char>(0xC0 | (value >> 6)));
+        result.push_back(static_cast<char>(0x80 | (value & 0x3F)));
+    }
+    else if (value <= 0xFFFF && !(value >= 0xD800 && value <= 0xDFFF)) {
+        result.push_back(static_cast<char>(0xE0 | (value >> 12)));
+        result.push_back(static_cast<char>(0x80 | ((value >> 6) & 0x3F)));
+        result.push_back(static_cast<char>(0x80 | (value & 0x3F)));
+    }
+    else if (value <= 0x10FFFF) {
+        result.push_back(static_cast<char>(0xF0 | (value >> 18)));
+        result.push_back(static_cast<char>(0x80 | ((value >> 12) & 0x3F)));
+        result.push_back(static_cast<char>(0x80 | ((value >> 6) & 0x3F)));
+        result.push_back(static_cast<char>(0x80 | (value & 0x3F)));
+    }
+    else { throw std::runtime_error("Invalid Unicode code point"); }
+    return result;
+}
+
+std::string Assembler::assemble(const ASTNode& entry, const std::vector<const ASTNode*>& modules) {
     addressTaken_.clear();
     instances_.clear();
     mutatingMethods_.clear();
@@ -47,18 +96,21 @@ std::string Assembler::assemble(const ASTNode& program) {
     variableMetadata_.clear();
     callSites_.clear();
     analysisPass_ = true;
-    assemblePass(program);
+    assemblePass(entry, modules);
     propagateCaptures();
     propagateMethodMutations();
     analysisPass_ = false;
-    return assemblePass(program);
+    return assemblePass(entry, modules);
 }
 
-std::string Assembler::assemblePass(const ASTNode& program) {
-    if (program.type != NodeType::Program) {
+std::string Assembler::assemblePass(const ASTNode& entry, const std::vector<const ASTNode*>& modules) {
+    if (entry.type != NodeType::Program) {
         throw std::invalid_argument("Expected program node");
     }
     needsTrap_ = false;
+    literalGlobals_.str("");
+    literalGlobals_.clear();
+    nextStringLiteral_ = 0;
     intrinsics_.clear();
     enumFunctions_.clear();
     declarationScopes_.clear();
@@ -82,18 +134,49 @@ std::string Assembler::assemblePass(const ASTNode& program) {
     outerScopes_.clear();
     nextLocalFunction_ = 0;
     const ASTNode* mainFunction = nullptr;
-    for (const auto& node : program.children) {
-        if (node->type == NodeType::FunctionDefinition && node->token.text == "main") {
+    for (const auto& node : entry.children) {
+        if (node->type == NodeType::FunctionDefinition && !node->externalC && node->token.text == "main") {
             mainFunction = node.get();
         }
     }
-    registerDeclarations(program, symbols_.root(), mainFunction != nullptr);
-    resolveTypes(program, symbols_.root(), {});
-    validateTypes(program, {});
+    for (const ASTNode* module : modules) {
+        if (module == nullptr || module->type != NodeType::Program) {
+            throw std::invalid_argument("Expected program node");
+        }
+        const bool entryModule = module == &entry;
+        if (!entryModule) {
+            for (const auto& node : module->children) {
+                if (node->type == NodeType::FunctionDefinition && !node->externalC && node->token.text == "main") {
+                    throw error(node->token, "Imported file cannot define main");
+                }
+            }
+        }
+        const bool registerRootVariables = mainFunction != nullptr || !entryModule;
+        registerDeclarations(*module, symbols_.root(), registerRootVariables);
+    }
+    for (const ASTNode* module : modules) {
+        resolveTypes(*module, symbols_.root(), {});
+        validateTypes(*module, {});
+    }
     prepareEnums();
     prepareMethods();
     std::string ir = "target datalayout = \"e-p:" + std::to_string(TypeHandler::pointerBits) + ":" +
         std::to_string(TypeHandler::pointerBits) + "\"\n";
+    std::unordered_set<std::string> declaredExterns;
+    ir += runtimeDeclarations(declaredExterns);
+    for (const ASTNode* function : functionDeclarations_) {
+        if (!function->externalC) { continue; }
+        const std::string& name = irNames_.at(function);
+        if (!declaredExterns.insert(name).second) {
+            continue;
+        }
+        std::string declaration = "declare " + llvmType(*function->declaredType) + " @" + name + "(";
+        for (std::size_t index = 0; index < function->children.size(); ++index) {
+            if (index != 0) { declaration += ", "; }
+            declaration += llvmType(*function->children[index]->declaredType);
+        }
+        ir += declaration + ")\n";
+    }
     for (const ASTNode* type : typeDeclarations_) {
         if (type->type != NodeType::EnumDefinition) {
             ir += "%c4r.type." + irNames_.at(type) + " = type { ";
@@ -124,21 +207,22 @@ std::string Assembler::assemblePass(const ASTNode& program) {
         if (!mainFunction->typeParameters.empty() || valueType(*mainFunction->declaredType) != ValueType::Int || mainFunction->children.size() != 1) {
             throw error(mainFunction->token, "Invalid main signature");
         }
-        for (const auto& node : program.children) {
+        for (const auto& node : entry.children) {
             if (node->type != NodeType::VariableDeclaration && node->type != NodeType::FunctionDefinition &&
                 node->type != NodeType::NamespaceDefinition && node->type != NodeType::ClassDefinition &&
-                node->type != NodeType::StructDefinition && node->type != NodeType::EnumDefinition) {
+                node->type != NodeType::StructDefinition && node->type != NodeType::EnumDefinition &&
+                node->type != NodeType::ImportDeclaration) {
                 throw error(node->token, "Top-level statements are not allowed with explicit main");
             }
         }
     }
     for (const ASTNode* node : functionDeclarations_) {
-        if (node->typeParameters.empty()) {
+        if (!node->externalC && node->typeParameters.empty()) {
             ir += emitFunction(*node, node == mainFunction);
         }
     }
     if (!mainFunction) {
-        ir += emitFunction(program, true);
+        ir += emitFunction(entry, true);
     }
     for (std::size_t i = 0; i < pendingFunctions_.size(); ++i) {
         PendingFunction pending = pendingFunctions_[i];
@@ -157,10 +241,57 @@ std::string Assembler::assemblePass(const ASTNode& program) {
         std::string type = intrinsic.substr(separator + 1);
         ir += "declare { " + type + ", i1 } @" + name + "(" + type + ", " + type + ")\n";
     }
+    ir += literalGlobals_.str();
     return ir;
 }
 
-void Assembler::registerDeclarations(const ASTNode& node, NamespaceScope& scope, bool explicitMain) {
+std::string Assembler::runtimeDeclarations(std::unordered_set<std::string>& declared) const {
+    struct RuntimeDeclaration {
+        const char* name;
+        const char* ir;
+    };
+    const RuntimeDeclaration declarations[] = {
+        {"c4r_list_create", "declare ptr @c4r_list_create(i64, ptr, ptr)"},
+        {"c4r_list_retain", "declare void @c4r_list_retain(ptr)"},
+        {"c4r_list_release", "declare void @c4r_list_release(ptr)"},
+        {"c4r_list_copy_handle", "declare void @c4r_list_copy_handle(ptr, ptr)"},
+        {"c4r_list_drop_handle", "declare void @c4r_list_drop_handle(ptr)"},
+        {"c4r_list_append_list", "declare void @c4r_list_append_list(ptr, ptr)"},
+        {"c4r_list_append_i64", "declare void @c4r_list_append_i64(ptr, i64)"},
+        {"c4r_list_append_u64", "declare void @c4r_list_append_u64(ptr, i64)"},
+        {"c4r_list_append_f64", "declare void @c4r_list_append_f64(ptr, double)"},
+        {"c4r_list_append_bool", "declare void @c4r_list_append_bool(ptr, i32)"},
+        {"c4r_list_append_codepoint", "declare void @c4r_list_append_codepoint(ptr, i32)"},
+        {"c4r_list_equal_bytes", "declare i1 @c4r_list_equal_bytes(ptr, ptr)"},
+        {"c4r_list_size", "declare i64 @c4r_list_size(ptr)"},
+        {"c4r_list_capacity", "declare i64 @c4r_list_capacity(ptr)"},
+        {"c4r_list_push", "declare void @c4r_list_push(ptr, ptr)"},
+        {"c4r_list_pop", "declare i1 @c4r_list_pop(ptr, ptr)"},
+        {"c4r_list_remove", "declare i1 @c4r_list_remove(ptr, i64)"},
+        {"c4r_list_at", "declare ptr @c4r_list_at(ptr, i64)"},
+        {"c4r_print_i64", "declare void @c4r_print_i64(i64)"},
+        {"c4r_print_u64", "declare void @c4r_print_u64(i64)"},
+        {"c4r_print_f64", "declare void @c4r_print_f64(double)"},
+        {"c4r_print_bool", "declare void @c4r_print_bool(i32)"},
+        {"c4r_print_codepoint", "declare void @c4r_print_codepoint(i32)"},
+        {"c4r_print_unichar", "declare void @c4r_print_unichar(ptr)"},
+        {"c4r_print_bytes", "declare void @c4r_print_bytes(ptr, i64)"},
+        {"c4r_print_codepoint_list", "declare void @c4r_print_codepoint_list(ptr)"},
+        {"c4r_input_i64", "declare i64 @c4r_input_i64(i64, i64)"},
+        {"c4r_input_u64", "declare i64 @c4r_input_u64(i64)"},
+        {"c4r_input_f64", "declare double @c4r_input_f64()"},
+        {"c4r_input_string", "declare ptr @c4r_input_string()"}
+    };
+    std::string ir;
+    for (const RuntimeDeclaration& declaration : declarations) {
+        ir += declaration.ir;
+        ir += "\n";
+        declared.insert(declaration.name);
+    }
+    return ir;
+}
+
+void Assembler::registerDeclarations(const ASTNode& node, NamespaceScope& scope, bool registerRootVariables) {
     for (const auto& child : node.children) {
         if (child->type == NodeType::AccessRule) {
             scope.accessRules.insert_or_assign(child->token.text, child->access);
@@ -171,7 +302,7 @@ void Assembler::registerDeclarations(const ASTNode& node, NamespaceScope& scope,
             if (!nested) {
                 throw error(child->token, "Duplicate namespace or symbol");
             }
-            registerDeclarations(*child, *nested, explicitMain);
+            registerDeclarations(*child, *nested, registerRootVariables);
             continue;
         }
         if (child->type == NodeType::ClassDefinition || child->type == NodeType::StructDefinition || child->type == NodeType::EnumDefinition) {
@@ -186,7 +317,7 @@ void Assembler::registerDeclarations(const ASTNode& node, NamespaceScope& scope,
             }
             continue;
         }
-        if (variable && !scope.parent && !explicitMain) {
+        if (variable && !scope.parent && !registerRootVariables) {
             continue;
         }
         const Symbol* symbol = symbols_.declare(scope, child->token, function ? SymbolKind::Function : SymbolKind::Variable, *child);
@@ -196,8 +327,14 @@ void Assembler::registerDeclarations(const ASTNode& node, NamespaceScope& scope,
         declarationScopes_[child.get()] = &scope;
         irNames_[child.get()] = symbol->irName;
         if (function) {
+            if (child->externalC) {
+                const_cast<Symbol*>(symbol)->irName = child->token.text;
+                irNames_[child.get()] = child->token.text;
+            }
             functionDeclarations_.push_back(child.get());
-            for (std::size_t i = 0; i + 1 < child->children.size(); ++i) {
+            std::size_t parameterCount = child->children.size();
+            if (!child->externalC && parameterCount != 0) { --parameterCount; }
+            for (std::size_t i = 0; i < parameterCount; ++i) {
                 if (child->children[i]->declaredType->isVoid) {
                     throw error(child->children[i]->token, "Invalid parameter type");
                 }
@@ -393,6 +530,7 @@ void Assembler::prepareMethods() {
 }
 
 bool Assembler::needsDestruction(const TypeInfo& type) const {
+    if (type.isList) { return true; }
     if (type.element) { return needsDestruction(*type.element); }
     if (!type.declaration || type.userEnum) { return false; }
     const auto& info = userTypes_.at(type.declaration);
@@ -410,6 +548,12 @@ bool Assembler::containsObject(const TypeInfo& type) const {
 
 void Assembler::destroy(const TypeInfo& type, const std::string& address) {
     if (!needsDestruction(type)) { return; }
+    if (type.isList) {
+        std::string list = registerName();
+        output_ << "    " << list << " = load ptr, ptr " << address << "\n";
+        output_ << "    call void @c4r_list_release(ptr " << list << ")\n";
+        return;
+    }
     if (type.element) {
         for (std::size_t i = type.length; i > 0; --i) {
             std::string element = registerName();
@@ -756,6 +900,16 @@ Assembler::Value Assembler::construct(const Type& type, const Token& token,
             }
             else if (formal.element) {
                 if (needsDestruction(formal)) {
+                    if (formal.isList) {
+                        std::string handle = registerName();
+                        std::string storage = registerName();
+                        output_ << "    " << handle << " = load ptr, ptr " << values[i].operand << "\n";
+                        output_ << "    call void @c4r_list_retain(ptr " << handle << ")\n";
+                        allocations_ << "    " << storage << " = alloca ptr\n";
+                        output_ << "    store ptr " << handle << ", ptr " << storage << "\n";
+                        parameters += ", ptr " + storage;
+                        continue;
+                    }
                     if (!values[i].temporary) { throw error(token, "Copying a destructible array is not permitted"); }
                     parameters += ", ptr " + values[i].operand;
                     consumeTemporary(values[i]);
@@ -820,7 +974,9 @@ Assembler::Type Assembler::substitute(const Type& type, const Substitutions& bin
         return result;
     }
     if (type->element) {
-        return std::make_shared<TypeInfo>(substitute(type->element, bindings), type->length);
+        auto result = std::make_shared<TypeInfo>(substitute(type->element, bindings), type->length);
+        result->isList = type->isList;
+        return result;
     }
     auto found = bindings.find(type->parameterName);
     if (found != bindings.end()) {
@@ -866,7 +1022,7 @@ void Assembler::inferType(const TypeInfo& formal, const Type& actual, Substituti
         }
         return;
     }
-    if (formal.element && actual->element && formal.length == actual->length) {
+    if (formal.element && actual->element && formal.isList == actual->isList && formal.length == actual->length) {
         inferType(*formal.element, actual->element, bindings, token);
     }
     else if (formal.pointee && actual->pointee && formal.pointeeMutable == actual->pointeeMutable) {
@@ -1099,6 +1255,7 @@ std::string Assembler::emitFunction(const ASTNode& function, bool entryPoint, co
         for (const auto& node : function.children) {
             if (node->type != NodeType::FunctionDefinition && node->type != NodeType::NamespaceDefinition &&
                 node->type != NodeType::ClassDefinition && node->type != NodeType::StructDefinition && node->type != NodeType::EnumDefinition &&
+                node->type != NodeType::ImportDeclaration &&
                 (!terminated_ || node->type == NodeType::CaptureDeclaration)) {
                 emitStatement(*node);
             }
@@ -1337,7 +1494,12 @@ void Assembler::initializeGlobals() {
 }
 
 std::runtime_error Assembler::error(const Token& token, const std::string& message) {
-    return std::runtime_error(message + " at " + std::to_string(token.line) + ":" + std::to_string(token.column));
+    std::string location;
+    if (!token.sourcePath.empty()) {
+        location = token.sourcePath + ":";
+    }
+    location += std::to_string(token.line) + ":" + std::to_string(token.column);
+    return std::runtime_error(message + " at " + location);
 }
 
 std::string Assembler::registerName() { return "%v" + std::to_string(nextRegister_++); }
@@ -1454,8 +1616,250 @@ Assembler::FunctionSymbol Assembler::enumFunction(const Symbol& symbol, const To
     return function;
 }
 
+std::string Assembler::addStringLiteral(const std::string& value) {
+    std::string name = "@.c4r.literal." + std::to_string(nextStringLiteral_++);
+    literalGlobals_ << name << " = private unnamed_addr constant [" << value.size() << " x i8] c\"";
+    constexpr char digits[] = "0123456789ABCDEF";
+    for (unsigned char byte : value) {
+        literalGlobals_ << "\\" << digits[byte >> 4] << digits[byte & 0x0F];
+    }
+    literalGlobals_ << "\", align 1\n";
+    return "getelementptr inbounds ([" + std::to_string(value.size()) + " x i8], ptr " + name + ", i64 0, i64 0)";
+}
+
+void Assembler::emitPrintValue(const ASTNode& node) {
+    if (node.type == NodeType::StringLiteral || node.type == NodeType::CStringLiteral) {
+        std::string bytes;
+        try {
+            TokenType type = node.type == NodeType::CStringLiteral ? CString : String;
+            bytes = decodeString(node.token.text, type);
+        }
+        catch (const std::runtime_error& exception) {
+            throw error(node.token, exception.what());
+        }
+        if (node.type == NodeType::CStringLiteral && !bytes.empty()) { bytes.pop_back(); }
+        std::string pointer = addStringLiteral(bytes);
+        output_ << "    call void @c4r_print_bytes(ptr " << pointer << ", i64 " << bytes.size() << ")\n";
+        return;
+    }
+    if (node.type == NodeType::FormatStringLiteral) {
+        for (const auto& part : node.children) {
+            if (part->type == NodeType::StringSegment) {
+                std::string source = "\"" + part->token.text + "\"";
+                std::string bytes;
+                try { bytes = decodeString(source, String); }
+                catch (const std::runtime_error& exception) { throw error(part->token, exception.what()); }
+                std::string pointer = addStringLiteral(bytes);
+                output_ << "    call void @c4r_print_bytes(ptr " << pointer << ", i64 " << bytes.size() << ")\n";
+            }
+            else { emitPrintValue(*part); }
+        }
+        return;
+    }
+    Value value = emitExpression(node);
+    if (value.type == ValueType::Array && value.arrayType && value.arrayType->isList &&
+        value.arrayType->element->isList && value.arrayType->element->element &&
+        value.arrayType->element->element->scalar == ValueType::Int8) {
+        std::string handle = registerName();
+        output_ << "    " << handle << " = load ptr, ptr " << value.operand << "\n";
+        output_ << "    call void @c4r_print_codepoint_list(ptr " << handle << ")\n";
+        return;
+    }
+    if (value.type == ValueType::Array && value.arrayType && value.arrayType->isList &&
+        !value.arrayType->element->element && value.arrayType->element->scalar == ValueType::Int8) {
+        std::string handle = registerName();
+        output_ << "    " << handle << " = load ptr, ptr " << value.operand << "\n";
+        output_ << "    call void @c4r_print_unichar(ptr " << handle << ")\n";
+        return;
+    }
+    if (value.type == ValueType::Bool) {
+        std::string boolean = registerName();
+        output_ << "    " << boolean << " = zext i1 " << value.operand << " to i32\n";
+        output_ << "    call void @c4r_print_bool(i32 " << boolean << ")\n";
+    }
+    else if (value.type == ValueType::Float || value.type == ValueType::Double) {
+        std::string number = value.operand;
+        if (value.type == ValueType::Float) {
+            number = registerName();
+            output_ << "    " << number << " = fpext float " << value.operand << " to double\n";
+        }
+        output_ << "    call void @c4r_print_f64(double " << number << ")\n";
+    }
+    else if (value.type == ValueType::UniChar || value.type == ValueType::Int8) {
+        const auto& type = TypeHandler::get(value.type);
+        std::string codepoint = value.operand;
+        if (type.bits < 32) {
+            codepoint = registerName();
+            output_ << "    " << codepoint << " = " << (type.isSigned ? "sext" : "zext") << " "
+                    << type.llvm << " " << value.operand << " to i32\n";
+        }
+        output_ << "    call void @c4r_print_codepoint(i32 " << codepoint << ")\n";
+    }
+    else if (TypeHandler::integer(value.type)) {
+        const auto& type = TypeHandler::get(value.type);
+        std::string integer = value.operand;
+        if (type.bits < 64) {
+            integer = registerName();
+            output_ << "    " << integer << " = " << (type.isSigned ? "sext" : "zext") << " "
+                    << type.llvm << " " << value.operand << " to i64\n";
+        }
+        output_ << "    call void @" << (type.isSigned ? "c4r_print_i64" : "c4r_print_u64")
+                << "(i64 " << integer << ")\n";
+    }
+    else {
+        throw error(node.token, "print does not support this type");
+    }
+}
+
+Assembler::Value Assembler::emitInput(const ASTNode& node, std::optional<ValueType> expected) {
+    if (!expected) { throw error(node.token, "input requires an expected type"); }
+    if (node.children.size() > 1) { throw error(node.token, "input accepts at most one prompt"); }
+    if (!node.children.empty()) {
+        const ASTNode& prompt = *node.children[0];
+        if (prompt.type != NodeType::StringLiteral && prompt.type != NodeType::CStringLiteral && prompt.type != NodeType::FormatStringLiteral) {
+            throw error(prompt.token, "input prompt must be a string literal");
+        }
+        emitPrintValue(prompt);
+    }
+    if (*expected == ValueType::Array) {
+        auto element = std::make_shared<TypeInfo>();
+        element->element = std::make_shared<TypeInfo>();
+        element->element->scalar = ValueType::Int8;
+        element->isList = true;
+        auto type = std::make_shared<TypeInfo>();
+        type->element = element;
+        type->isList = true;
+        std::string storage = registerName();
+        std::string handle = registerName();
+        allocations_ << "    " << storage << " = alloca ptr\n";
+        output_ << "    " << handle << " = call ptr @c4r_input_string()\n";
+        output_ << "    store ptr " << handle << ", ptr " << storage << "\n";
+        Value value{ValueType::Array, storage, std::nullopt, type, false};
+        value.temporary = true;
+        temporaries_.push_back(value);
+        return value;
+    }
+    if (TypeHandler::floating(*expected)) {
+        std::string wide = registerName();
+        output_ << "    " << wide << " = call double @c4r_input_f64()\n";
+        if (*expected == ValueType::Double) { return {*expected, wide}; }
+        std::string value = registerName();
+        output_ << "    " << value << " = fptrunc double " << wide << " to float\n";
+        return {*expected, value};
+    }
+    if (*expected == ValueType::Bool) {
+        std::string wide = registerName();
+        output_ << "    " << wide << " = call i64 @c4r_input_i64(i64 0, i64 1)\n";
+        std::string value = registerName();
+        output_ << "    " << value << " = trunc i64 " << wide << " to i1\n";
+        return {*expected, value};
+    }
+    if (!TypeHandler::integer(*expected)) { throw error(node.token, "input does not support this type"); }
+    const auto& type = TypeHandler::get(*expected);
+    if (type.isSigned) {
+        BigInteger limit = BigInteger::power(2, type.bits - 1);
+        std::string value = registerName();
+        output_ << "    " << value << " = call i64 @c4r_input_i64(i64 " << (-limit).str() << ", i64 " << (limit - 1).str() << ")\n";
+        if (type.bits == 64) { return {*expected, value}; }
+        std::string narrowed = registerName();
+        output_ << "    " << narrowed << " = trunc i64 " << value << " to " << type.llvm << "\n";
+        return {*expected, narrowed};
+    }
+    BigInteger maximum = BigInteger::power(2, type.bits) - 1;
+    std::string value = registerName();
+    output_ << "    " << value << " = call i64 @c4r_input_u64(i64 " << maximum.str() << ")\n";
+    if (type.bits == 64) { return {*expected, value}; }
+    std::string narrowed = registerName();
+    output_ << "    " << narrowed << " = trunc i64 " << value << " to " << type.llvm << "\n";
+    return {*expected, narrowed};
+}
+
 Assembler::Value Assembler::emitMethodCall(const ASTNode& node) {
     Value object = emitExpression(*node.receiver);
+    if (object.type == ValueType::Array && object.arrayType && object.arrayType->isList) {
+        bool mutating = node.token.text == "push" || node.token.text == "pop" || node.token.text == "remove";
+        if (mutating && !object.writable) {
+            throw error(node.token, "Mutating List method requires a mutable variable");
+        }
+        std::string handle = registerName();
+        output_ << "    " << handle << " = load ptr, ptr " << object.operand << "\n";
+        const Type& elementType = object.arrayType->element;
+        if (node.token.text == "size" || node.token.text == "capacity") {
+            if (!node.children.empty()) { throw error(node.token, "List query takes no arguments"); }
+            std::string result = registerName();
+            std::string function = node.token.text == "size" ? "c4r_list_size" : "c4r_list_capacity";
+            std::string wide = registerName();
+            output_ << "    " << wide << " = call i64 @" << function << "(ptr " << handle << ")\n";
+            output_ << "    " << result << " = trunc i64 " << wide << " to i32\n";
+            return {ValueType::Int, result};
+        }
+        if (node.token.text == "push") {
+            if (node.children.size() != 1) { throw error(node.token, "List.push expects one argument"); }
+            Value value = emitExpression(*node.children[0], valueType(*elementType));
+            if (!matches(value, *elementType)) { throw error(node.token, "List element type mismatch"); }
+            std::string address = registerName();
+            allocations_ << "    " << address << " = alloca " << llvmType(*elementType) << "\n";
+            if (value.type == ValueType::Object || (value.type == ValueType::Array && !elementType->isList)) {
+                throw error(node.token, "List.push for aggregate elements is not supported yet");
+            }
+            std::string operand = value.operand;
+            if (value.type == ValueType::Array && elementType->isList) {
+                operand = registerName();
+                output_ << "    " << operand << " = load ptr, ptr " << value.operand << "\n";
+            }
+            output_ << "    store " << llvmType(*elementType) << " " << operand << ", ptr " << address << "\n";
+            output_ << "    call void @c4r_list_push(ptr " << handle << ", ptr " << address << ")\n";
+            return {ValueType::Void, ""};
+        }
+        if (node.token.text == "pop") {
+            if (!node.children.empty()) { throw error(node.token, "List.pop takes no arguments"); }
+            std::string address = registerName();
+            std::string succeeded = registerName();
+            allocations_ << "    " << address << " = alloca " << llvmType(*elementType) << "\n";
+            output_ << "    " << succeeded << " = call i1 @c4r_list_pop(ptr " << handle << ", ptr " << address << ")\n";
+            std::string validBlock = blockName();
+            std::string trapBlock = blockName();
+            output_ << "    br i1 " << succeeded << ", label %" << validBlock << ", label %" << trapBlock << "\n";
+            startBlock(trapBlock);
+            needsTrap_ = true;
+            output_ << "    call void @llvm.trap()\n    unreachable\n";
+            startBlock(validBlock);
+            if (elementType->isList || elementType->declaration || elementType->element) {
+                Value value{ValueType::Array, address, std::nullopt, elementType, false};
+                if (needsDestruction(*elementType)) {
+                    value.temporary = true;
+                    temporaries_.push_back(value);
+                }
+                return value;
+            }
+            std::string result = registerName();
+            output_ << "    " << result << " = load " << llvmType(*elementType) << ", ptr " << address << "\n";
+            return {valueType(*elementType), result};
+        }
+        if (node.token.text == "remove") {
+            if (node.children.size() != 1) { throw error(node.token, "List.remove expects one index"); }
+            Value index = emitExpression(*node.children[0]);
+            if (!TypeHandler::integer(index.type)) { throw error(node.token, "List index must be an integer"); }
+            std::string indexOperand = index.operand;
+            if (TypeHandler::get(index.type).bits < 64) {
+                indexOperand = registerName();
+                const auto& scalar = TypeHandler::get(index.type);
+                output_ << "    " << indexOperand << " = " << (scalar.isSigned ? "sext" : "zext") << " "
+                        << scalar.llvm << " " << index.operand << " to i64\n";
+            }
+            std::string removed = registerName();
+            output_ << "    " << removed << " = call i1 @c4r_list_remove(ptr " << handle << ", i64 " << indexOperand << ")\n";
+            std::string validBlock = blockName();
+            std::string trapBlock = blockName();
+            output_ << "    br i1 " << removed << ", label %" << validBlock << ", label %" << trapBlock << "\n";
+            startBlock(trapBlock);
+            needsTrap_ = true;
+            output_ << "    call void @llvm.trap()\n    unreachable\n";
+            startBlock(validBlock);
+            return {ValueType::Void, ""};
+        }
+        throw error(node.token, "Unknown List method '" + node.token.text + "'");
+    }
     if (object.type != ValueType::Object || !object.arrayType) { throw error(node.token, "Method requires an object"); }
     const auto& info = userTypes_.at(object.arrayType->declaration);
     const Symbol* symbol = symbols_.lookup(*info.scope, {}, node.token);
@@ -1518,6 +1922,11 @@ std::string Assembler::captureAddress(const ASTNode* declaration, const Token& t
 Assembler::Value Assembler::emitCall(const ASTNode& call) {
     const auto& token = call.token;
     const auto& arguments = call.children;
+    if (token.text == "print" && call.qualifiers.empty()) {
+        if (arguments.size() != 1) { throw error(token, "print expects one argument"); }
+        emitPrintValue(*arguments[0]);
+        return {ValueType::Void, ""};
+    }
     Binding binding = resolveName(token.text, call.qualifiers);
     if (binding.kind == BindingKind::Type) {
         return construct(userTypes_.at(binding.symbol->declaration).type, token, arguments, false);
@@ -1557,7 +1966,9 @@ Assembler::Value Assembler::emitFunctionCall(const ASTNode& definition, std::str
     if (!types.empty() && definition.typeParameters.empty()) {
         throw error(token, "Type arguments require a generic function");
     }
-    if (arguments.size() + 1 != definition.children.size()) {
+    std::size_t parameterCount = definition.children.size();
+    if (!definition.externalC && parameterCount != 0) { --parameterCount; }
+    if (arguments.size() != parameterCount) {
         throw error(token, "Function argument count mismatch");
     }
     std::vector<Value> actual;
@@ -1641,6 +2052,17 @@ Assembler::Value Assembler::emitFunctionCall(const ASTNode& definition, std::str
         }
         if (!parameters.empty()) {
             parameters += ", ";
+        }
+        if (expected.isList) {
+            std::string handle = registerName();
+            std::string address = registerName();
+            output_ << "    " << handle << " = load ptr, ptr " << value.operand << "\n";
+            output_ << "    call void @c4r_list_retain(ptr " << handle << ")\n";
+            allocations_ << "    " << address << " = alloca ptr\n";
+            output_ << "    store ptr " << handle << ", ptr " << address << "\n";
+            parameters += "ptr " + address;
+            consumeTemporary(value);
+            continue;
         }
         if (value.type == ValueType::Object || (value.type == ValueType::Array && needsDestruction(expected))) {
             std::string address = value.operand;
@@ -1761,6 +2183,7 @@ std::string Assembler::scalarType(ValueType type) {
 
 std::string Assembler::llvmType(const TypeInfo& type) const {
     if (type.pointee) { return "ptr"; }
+    if (type.isList) { return "ptr"; }
     if (type.declaration) {
         if (type.userEnum) {
             const ASTNode* declaration = type.declaration;
@@ -1769,10 +2192,17 @@ std::string Assembler::llvmType(const TypeInfo& type) const {
         }
         return "%c4r.type." + type.userName;
     }
-    if (!type.element) {
+    if (!type.element || type.isList) {
         return scalarType(valueType(type));
     }
     return "[" + std::to_string(type.length) + " x " + llvmType(*type.element) + "]";
+}
+
+std::size_t Assembler::typeSize(const TypeInfo& type) const {
+    if (type.pointee || type.isList || type.declaration) { return sizeof(void*); }
+    if (type.element) { return type.length * typeSize(*type.element); }
+    unsigned bits = TypeHandler::get(valueType(type)).bits;
+    return (bits + 7) / 8;
 }
 
 Assembler::ElementAddress Assembler::emitIndexAddress(const ASTNode& node) {
@@ -1783,6 +2213,31 @@ Assembler::ElementAddress Assembler::emitIndexAddress(const ASTNode& node) {
     Value index = emitExpression(*node.children[1]);
     if (!TypeHandler::integer(index.type)) {
         throw error(node.token, "Array index must be an integer");
+    }
+    if (base.arrayType->isList) {
+        const auto& indexType = TypeHandler::get(index.type);
+        std::string indexOperand = index.operand;
+        if (indexType.bits < 64) {
+            indexOperand = registerName();
+            output_ << "    " << indexOperand << " = " << (indexType.isSigned ? "sext" : "zext") << " "
+                    << indexType.llvm << " " << index.operand << " to i64\n";
+        }
+        std::string handle = registerName();
+        std::string size = registerName();
+        std::string valid = registerName();
+        std::string validBlock = blockName();
+        std::string trapBlock = blockName();
+        output_ << "    " << handle << " = load ptr, ptr " << base.operand << "\n";
+        output_ << "    " << size << " = call i64 @c4r_list_size(ptr " << handle << ")\n";
+        output_ << "    " << valid << " = icmp ult i64 " << indexOperand << ", " << size << "\n";
+        output_ << "    br i1 " << valid << ", label %" << validBlock << ", label %" << trapBlock << "\n";
+        startBlock(trapBlock);
+        needsTrap_ = true;
+        output_ << "    call void @llvm.trap()\n    unreachable\n";
+        startBlock(validBlock);
+        std::string address = registerName();
+        output_ << "    " << address << " = call ptr @c4r_list_at(ptr " << handle << ", i64 " << indexOperand << ")\n";
+        return {base.arrayType->element, address, base.writable, nullptr, base.origin, nullptr, base.lifetime};
     }
     if (index.constant && (*index.constant < 0 || *index.constant >= static_cast<long long>(base.arrayType->length))) {
         throw error(node.token, "Array index out of bounds");
@@ -2008,6 +2463,22 @@ Assembler::ElementAddress Assembler::emitAddress(const ASTNode& node) {
 }
 
 void Assembler::initializeArray(const ASTNode& initializer, const TypeInfo& type, const std::string& address) {
+    if (initializer.type == NodeType::CStringLiteral) {
+        std::string bytes;
+        try { bytes = decodeString(initializer.token.text, CString); }
+        catch (const std::runtime_error& exception) { throw error(initializer.token, exception.what()); }
+        if (bytes.size() != type.length || (type.element->scalar != ValueType::UInt8 && type.element->scalar != ValueType::Int8)) {
+            throw error(initializer.token, "C string literal does not match the fixed byte array type");
+        }
+        for (std::size_t index = 0; index < bytes.size(); ++index) {
+            std::string element = registerName();
+            output_ << "    " << element << " = getelementptr " << llvmType(type) << ", ptr " << address
+                    << ", i32 0, i64 " << index << "\n";
+            output_ << "    store " << llvmType(*type.element) << " "
+                    << static_cast<unsigned int>(static_cast<unsigned char>(bytes[index])) << ", ptr " << element << "\n";
+        }
+        return;
+    }
     if (initializer.type != NodeType::ArrayInitializer) {
         std::string previous = constructionTarget_;
         if (needsDestruction(type)) { constructionTarget_ = address; }
@@ -2252,6 +2723,38 @@ void Assembler::emitStatement(const ASTNode& node) {
             scopes_.back().emplace(node.token.text, std::move(variable));
             return;
         }
+        if (node.declaredType->isList) {
+            std::string storage = registerName();
+            allocations_ << "    " << storage << " = alloca ptr\n";
+            if (node.children.empty()) {
+                std::string handle = registerName();
+                std::string copyFunction = "null";
+                std::string dropFunction = "null";
+                if (node.declaredType->element->isList) {
+                    copyFunction = "@c4r_list_copy_handle";
+                    dropFunction = "@c4r_list_drop_handle";
+                }
+                output_ << "    " << handle << " = call ptr @c4r_list_create(i64 " << typeSize(*node.declaredType->element)
+                        << ", ptr " << copyFunction << ", ptr " << dropFunction << ")\n";
+                output_ << "    store ptr " << handle << ", ptr " << storage << "\n";
+            }
+            else {
+                Value initial = emitExpression(*node.children[0], ValueType::Array);
+                if (initial.type != ValueType::Array || !initial.arrayType || !TypeHandler::equal(*initial.arrayType, *node.declaredType)) {
+                    throw error(node.token, "List initializer type mismatch");
+                }
+                std::string handle = registerName();
+                output_ << "    " << handle << " = load ptr, ptr " << initial.operand << "\n";
+                output_ << "    call void @c4r_list_retain(ptr " << handle << ")\n";
+                output_ << "    store ptr " << handle << ", ptr " << storage << "\n";
+            }
+            Value value{ValueType::Array, storage, std::nullopt, node.declaredType, node.mutableVariable};
+            Variable variable{value, node.mutableVariable, true, &node, currentFunction_};
+            owners_.back().push_back(variable);
+            if (analysisPass_) { variableMetadata_.insert_or_assign(&node, variable); }
+            scopes_.back().emplace(node.token.text, std::move(variable));
+            return;
+        }
         if (valueType(*node.declaredType) == ValueType::Object) {
             const Type& type = node.declaredType;
             std::string storage = registerName();
@@ -2403,6 +2906,19 @@ void Assembler::emitStatement(const ASTNode& node) {
             initializedFields_.insert(field->field);
         }
         if (variable.value.type == ValueType::Array) {
+            if (variable.value.arrayType && variable.value.arrayType->isList) {
+                if (assignment.text != "=") { throw error(node.token, "List assignment requires '='"); }
+                Value value = emitExpression(*node.children[1], ValueType::Array);
+                if (!matches(value, *variable.value.arrayType)) { throw error(node.token, "List assignment type mismatch"); }
+                std::string newHandle = registerName();
+                std::string oldHandle = registerName();
+                output_ << "    " << newHandle << " = load ptr, ptr " << value.operand << "\n";
+                output_ << "    call void @c4r_list_retain(ptr " << newHandle << ")\n";
+                output_ << "    " << oldHandle << " = load ptr, ptr " << address << "\n";
+                output_ << "    store ptr " << newHandle << ", ptr " << address << "\n";
+                output_ << "    call void @c4r_list_release(ptr " << oldHandle << ")\n";
+                return;
+            }
             throw error(node.token, "Array assignment is not supported");
         }
         if (variable.value.type == ValueType::Object) {
@@ -2571,6 +3087,15 @@ void Assembler::emitStatement(const ASTNode& node) {
                 if (!initializedFields_.contains(field)) { throw error(field->token, "Field is not initialized"); }
             }
         }
+        if (scope.target.empty() && value.type == ValueType::Array && value.arrayType && value.arrayType->isList) {
+            if (!TypeHandler::equal(*value.arrayType, *currentFunction_->declaredType)) {
+                throw error(node.token, "List return type mismatch");
+            }
+            std::string handle = registerName();
+            output_ << "    " << handle << " = load ptr, ptr " << value.operand << "\n";
+            output_ << "    call void @c4r_list_retain(ptr " << handle << ")\n";
+            output_ << "    store ptr " << handle << ", ptr %result\n";
+        }
         if (scope.target.empty()) {
             destroyTemporaries();
             destroyScope(0);
@@ -2584,6 +3109,11 @@ void Assembler::emitStatement(const ASTNode& node) {
                 throw error(node.token, "Array return type mismatch");
             }
             if (needsDestruction(*value.arrayType)) {
+                if (value.arrayType->isList && scope.target.empty()) {
+                    output_ << "    ret void\n";
+                    terminated_ = true;
+                    return;
+                }
                 if (value.operand != "%result") { throw error(node.token, "Copying a destructible array is not permitted"); }
                 consumeTemporary(value);
                 output_ << "    ret void\n";
@@ -2800,6 +3330,20 @@ std::optional<Assembler::ValueType> Assembler::numericHint(const ASTNode& node) 
             if (TypeHandler::integer(type) || TypeHandler::floating(type) || type == ValueType::UniChar) {
                 return type;
             }
+            const auto& info = binding.variable->value.arrayType;
+            if (type == ValueType::Array && info && info->isList && info->element && !info->element->element &&
+                info->element->scalar == ValueType::Int8) { return ValueType::Array; }
+        }
+    }
+    if (node.type == NodeType::FunctionCall) {
+        Binding binding = resolveName(node.token.text, node.qualifiers);
+        if (binding.kind == BindingKind::Function && binding.function.function) {
+            Type type = binding.function.function->declaredType;
+            if (!type->parameterName.empty() && !node.typeArguments.empty()) { type = node.typeArguments.front(); }
+            ValueType value = valueType(*type);
+            if (TypeHandler::integer(value) || TypeHandler::floating(value) || value == ValueType::UniChar || value == ValueType::Array) {
+                return value;
+            }
         }
     }
     if (node.type == NodeType::BinaryExpression || node.type == NodeType::UnaryExpression) {
@@ -2839,15 +3383,176 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
         catch (const std::runtime_error& exception) {
             throw error(node.token, exception.what());
         }
-        ValueType type = ValueType::UniChar;
-        if (expected) {
-            type = *expected;
+        bool listCharacter = !expected || *expected == ValueType::Array;
+        if (listCharacter) {
+            std::string bytes;
+            try { bytes = encodeUtf8Codepoint(code); }
+            catch (const std::runtime_error& exception) { throw error(node.token, exception.what()); }
+            auto element = std::make_shared<TypeInfo>();
+            element->scalar = ValueType::Int8;
+            auto type = std::make_shared<TypeInfo>();
+            type->element = element;
+            type->isList = true;
+            std::string storage = registerName();
+            std::string handle = registerName();
+            allocations_ << "    " << storage << " = alloca ptr\n";
+            output_ << "    " << handle << " = call ptr @c4r_list_create(i64 1, ptr null, ptr null)\n";
+            output_ << "    store ptr " << handle << ", ptr " << storage << "\n";
+            for (unsigned char byte : bytes) {
+                std::string address = registerName();
+                allocations_ << "    " << address << " = alloca i8\n";
+                output_ << "    store i8 " << static_cast<unsigned int>(byte) << ", ptr " << address << "\n";
+                output_ << "    call void @c4r_list_push(ptr " << handle << ", ptr " << address << ")\n";
+            }
+            Value value{ValueType::Array, storage, std::nullopt, type, false};
+            value.temporary = true;
+            temporaries_.push_back(value);
+            return value;
         }
+        ValueType type = *expected;
         BigInteger value(static_cast<long long>(code));
         if (type != ValueType::UniChar && (!TypeHandler::integer(type) || !TypeHandler::fits(type, value))) {
             throw error(node.token, "Character literal out of range for expected type");
         }
         return {type, value.str(), value};
+    }
+    if (node.type == NodeType::StringLiteral) {
+        std::string bytes;
+        try { bytes = decodeString(node.token.text, String); }
+        catch (const std::runtime_error& exception) { throw error(node.token, exception.what()); }
+        std::vector<std::uint32_t> codepoints;
+        try { codepoints = decodeUtf8Codepoints(bytes); }
+        catch (const std::runtime_error& exception) { throw error(node.token, exception.what()); }
+        auto element = std::make_shared<TypeInfo>();
+        element->element = std::make_shared<TypeInfo>();
+        element->element->scalar = ValueType::Int8;
+        element->isList = true;
+        auto type = std::make_shared<TypeInfo>();
+        type->element = element;
+        type->isList = true;
+        std::string storage = registerName();
+        std::string handle = registerName();
+        allocations_ << "    " << storage << " = alloca ptr\n";
+        output_ << "    " << handle << " = call ptr @c4r_list_create(i64 8, ptr @c4r_list_copy_handle, ptr @c4r_list_drop_handle)\n";
+        output_ << "    store ptr " << handle << ", ptr " << storage << "\n";
+        for (std::uint32_t codepoint : codepoints) {
+            std::string bytes = encodeUtf8Codepoint(codepoint);
+            std::string character = registerName();
+            allocations_ << "    " << character << " = alloca ptr\n";
+            std::string characterHandle = registerName();
+            output_ << "    " << characterHandle << " = call ptr @c4r_list_create(i64 1, ptr null, ptr null)\n";
+            for (unsigned char byte : bytes) {
+                std::string address = registerName();
+                allocations_ << "    " << address << " = alloca i8\n";
+                output_ << "    store i8 " << static_cast<unsigned int>(byte) << ", ptr " << address << "\n";
+                output_ << "    call void @c4r_list_push(ptr " << characterHandle << ", ptr " << address << ")\n";
+            }
+            output_ << "    store ptr " << characterHandle << ", ptr " << character << "\n";
+            output_ << "    call void @c4r_list_push(ptr " << handle << ", ptr " << character << ")\n";
+            output_ << "    call void @c4r_list_release(ptr " << characterHandle << ")\n";
+        }
+        Value value{ValueType::Array, storage, std::nullopt, type, false};
+        value.temporary = true;
+        temporaries_.push_back(value);
+        return value;
+    }
+    if (node.type == NodeType::CStringLiteral) {
+        std::string bytes;
+        try { bytes = decodeString(node.token.text, CString); }
+        catch (const std::runtime_error& exception) { throw error(node.token, exception.what()); }
+        std::string pointer = addStringLiteral(bytes);
+        auto pointee = std::make_shared<TypeInfo>();
+        pointee->scalar = ValueType::Int8;
+        auto type = std::make_shared<TypeInfo>();
+        type->pointee = pointee;
+        Value value{ValueType::Pointer, pointer, std::nullopt, type};
+        value.nonnull = true;
+        value.origin = Origin::External;
+        return value;
+    }
+    if (node.type == NodeType::FormatStringLiteral) {
+        auto element = std::make_shared<TypeInfo>();
+        element->element = std::make_shared<TypeInfo>();
+        element->element->scalar = ValueType::Int8;
+        element->isList = true;
+        auto type = std::make_shared<TypeInfo>();
+        type->element = element;
+        type->isList = true;
+        std::string storage = registerName();
+        std::string handle = registerName();
+        allocations_ << "    " << storage << " = alloca ptr\n";
+        output_ << "    " << handle << " = call ptr @c4r_list_create(i64 8, ptr @c4r_list_copy_handle, ptr @c4r_list_drop_handle)\n";
+        output_ << "    store ptr " << handle << ", ptr " << storage << "\n";
+        for (const auto& part : node.children) {
+            if (part->type == NodeType::StringSegment) {
+                std::string bytes;
+                try { bytes = decodeString("\"" + part->token.text + "\"", String); }
+                catch (const std::runtime_error& exception) { throw error(part->token, exception.what()); }
+                std::vector<std::uint32_t> codepoints;
+                try { codepoints = decodeUtf8Codepoints(bytes); }
+                catch (const std::runtime_error& exception) { throw error(part->token, exception.what()); }
+                for (std::uint32_t codepoint : codepoints) {
+                    output_ << "    call void @c4r_list_append_codepoint(ptr " << handle << ", i32 " << codepoint << ")\n";
+                }
+                continue;
+            }
+            Value embedded = emitExpression(*part);
+            if (embedded.type == ValueType::Array && embedded.arrayType && embedded.arrayType->isList &&
+                embedded.arrayType->element->isList && embedded.arrayType->element->element &&
+                embedded.arrayType->element->element->scalar == ValueType::Int8) {
+                std::string embeddedHandle = registerName();
+                output_ << "    " << embeddedHandle << " = load ptr, ptr " << embedded.operand << "\n";
+                output_ << "    call void @c4r_list_append_list(ptr " << handle << ", ptr " << embeddedHandle << ")\n";
+            }
+            else if (embedded.type == ValueType::Array && embedded.arrayType && embedded.arrayType->isList &&
+                !embedded.arrayType->element->element && embedded.arrayType->element->scalar == ValueType::Int8) {
+                std::string embeddedHandle = registerName();
+                std::string address = registerName();
+                output_ << "    " << embeddedHandle << " = load ptr, ptr " << embedded.operand << "\n";
+                allocations_ << "    " << address << " = alloca ptr\n";
+                output_ << "    store ptr " << embeddedHandle << ", ptr " << address << "\n";
+                output_ << "    call void @c4r_list_push(ptr " << handle << ", ptr " << address << ")\n";
+            }
+            else if (embedded.type == ValueType::Bool) {
+                std::string boolean = registerName();
+                output_ << "    " << boolean << " = zext i1 " << embedded.operand << " to i32\n";
+                output_ << "    call void @c4r_list_append_bool(ptr " << handle << ", i32 " << boolean << ")\n";
+            }
+            else if (embedded.type == ValueType::Float || embedded.type == ValueType::Double) {
+                std::string number = embedded.operand;
+                if (embedded.type == ValueType::Float) {
+                    number = registerName();
+                    output_ << "    " << number << " = fpext float " << embedded.operand << " to double\n";
+                }
+                output_ << "    call void @c4r_list_append_f64(ptr " << handle << ", double " << number << ")\n";
+            }
+            else if (embedded.type == ValueType::UniChar || embedded.type == ValueType::Int8) {
+                std::string codepoint = embedded.operand;
+                const auto& scalar = TypeHandler::get(embedded.type);
+                if (scalar.bits < 32) {
+                    codepoint = registerName();
+                    output_ << "    " << codepoint << " = " << (scalar.isSigned ? "sext" : "zext") << " "
+                            << scalar.llvm << " " << embedded.operand << " to i32\n";
+                }
+                output_ << "    call void @c4r_list_append_codepoint(ptr " << handle << ", i32 " << codepoint << ")\n";
+            }
+            else if (TypeHandler::integer(embedded.type)) {
+                const auto& scalar = TypeHandler::get(embedded.type);
+                std::string number = embedded.operand;
+                if (scalar.bits < 64) {
+                    number = registerName();
+                    output_ << "    " << number << " = " << (scalar.isSigned ? "sext" : "zext") << " "
+                            << scalar.llvm << " " << embedded.operand << " to i64\n";
+                }
+                output_ << "    call void @c4r_list_append_" << (scalar.isSigned ? "i64" : "u64")
+                        << "(ptr " << handle << ", i64 " << number << ")\n";
+            }
+            else { throw error(part->token, "Unsupported format expression type"); }
+        }
+        Value value{ValueType::Array, storage, std::nullopt, type, false};
+        value.temporary = true;
+        temporaries_.push_back(value);
+        return value;
     }
     if (node.type == NodeType::Identifier) {
         Binding binding = resolveName(node.token.text, node.qualifiers);
@@ -2898,6 +3603,7 @@ Assembler::Value Assembler::emitExpression(const ASTNode& node, std::optional<Va
         throw error(node.token, "Undeclared identifier '" + node.token.text + "'");
     }
     if (node.type == NodeType::FunctionCall) {
+        if (node.token.text == "input" && node.qualifiers.empty()) { return emitInput(node, expected); }
         return emitCall(node);
     }
     if (node.type == NodeType::MethodCall) { return emitMethodCall(node); }
@@ -3225,6 +3931,22 @@ Assembler::Value Assembler::emitBinary(const Token& token, Value left, Value rig
         left.arrayType.reset();
         right.arrayType.reset();
         return emitBinary(token, std::move(left), std::move(right));
+    }
+    if (left.type == ValueType::Array && right.type == ValueType::Array && left.arrayType && right.arrayType &&
+        left.arrayType->isList && right.arrayType->isList && left.arrayType->element && right.arrayType->element &&
+        !left.arrayType->element->element && !right.arrayType->element->element &&
+        left.arrayType->element->scalar == ValueType::Int8 && right.arrayType->element->scalar == ValueType::Int8 &&
+        (op == "==" || op == "!=")) {
+        std::string leftHandle = registerName();
+        std::string rightHandle = registerName();
+        std::string equal = registerName();
+        output_ << "    " << leftHandle << " = load ptr, ptr " << left.operand << "\n";
+        output_ << "    " << rightHandle << " = load ptr, ptr " << right.operand << "\n";
+        output_ << "    " << equal << " = call i1 @c4r_list_equal_bytes(ptr " << leftHandle << ", ptr " << rightHandle << ")\n";
+        if (op == "==") { return {ValueType::Bool, equal}; }
+        std::string result = registerName();
+        output_ << "    " << result << " = xor i1 " << equal << ", true\n";
+        return {ValueType::Bool, result};
     }
     if (left.type != right.type) {
         if (canWiden(left.type, right.type)) {

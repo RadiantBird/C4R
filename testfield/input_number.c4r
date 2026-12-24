@@ -1,0 +1,2 @@
+int age = input("Age: ");
+return age;

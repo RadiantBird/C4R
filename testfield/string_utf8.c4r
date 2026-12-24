@@ -1,0 +1,5 @@
+string text = "日本語🌐";
+if (text[0] == '日' && text[1] == '本' && text[2] == '語' && text[3] == '🌐') {
+    return 42;
+}
+return 0;

@@ -13,6 +13,74 @@
 
 namespace c4r {
 
+static void appendUtf8(std::string& output, std::uint32_t value) {
+    if (value <= 0x7F) { output.push_back(static_cast<char>(value)); }
+    else if (value <= 0x7FF) {
+        output.push_back(static_cast<char>(0xC0 | (value >> 6)));
+        output.push_back(static_cast<char>(0x80 | (value & 0x3F)));
+    }
+    else if (value <= 0xFFFF) {
+        output.push_back(static_cast<char>(0xE0 | (value >> 12)));
+        output.push_back(static_cast<char>(0x80 | ((value >> 6) & 0x3F)));
+        output.push_back(static_cast<char>(0x80 | (value & 0x3F)));
+    }
+    else {
+        output.push_back(static_cast<char>(0xF0 | (value >> 18)));
+        output.push_back(static_cast<char>(0x80 | ((value >> 12) & 0x3F)));
+        output.push_back(static_cast<char>(0x80 | ((value >> 6) & 0x3F)));
+        output.push_back(static_cast<char>(0x80 | (value & 0x3F)));
+    }
+}
+
+std::string decodeString(std::string_view literal, TokenType type) {
+    std::size_t position = 0;
+    if (type == CString || type == FormatString) { position = 1; }
+    std::string result;
+    for (std::size_t i = position + 1; i + 1 < literal.size(); ++i) {
+        if (literal[i] != '\\') { result.push_back(literal[i]); continue; }
+        if (++i + 1 >= literal.size()) { throw std::runtime_error("Invalid string escape"); }
+        char escape = literal[i];
+        switch (escape) {
+        case '\\': result.push_back('\\'); break;
+        case '"': result.push_back('"'); break;
+        case '\'': result.push_back('\''); break;
+        case '0': result.push_back('\0'); break;
+        case 'n': result.push_back('\n'); break;
+        case 'r': result.push_back('\r'); break;
+        case 't': result.push_back('\t'); break;
+        case 'a': result.push_back('\a'); break;
+        case 'b': result.push_back('\b'); break;
+        case 'f': result.push_back('\f'); break;
+        case 'v': result.push_back('\v'); break;
+        case 'x':
+        case 'u':
+        case 'U': {
+            std::size_t digits = 2;
+            if (escape == 'u') { digits = 4; }
+            if (escape == 'U') { digits = 8; }
+            if (i + digits + 1 >= literal.size()) { throw std::runtime_error("Invalid string escape"); }
+            std::uint32_t value = 0;
+            auto parsed = std::from_chars(literal.data() + i + 1, literal.data() + i + 1 + digits, value, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != literal.data() + i + 1 + digits) {
+                throw std::runtime_error("Invalid string escape");
+            }
+            if (escape == 'x') { result.push_back(static_cast<char>(value)); }
+            else {
+                if (value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) {
+                    throw std::runtime_error("Invalid Unicode escape");
+                }
+                appendUtf8(result, value);
+            }
+            i += digits;
+            break;
+        }
+        default: throw std::runtime_error("Unknown string escape");
+        }
+    }
+    if (type == CString) { result.push_back('\0'); }
+    return result;
+}
+
 std::uint32_t decodeCharacter(std::string_view literal) {
 std::string_view text = literal.substr(1, literal.size() - 2);
 if (text.empty()) {
@@ -101,7 +169,7 @@ if (consumed != text.size() || value > 0x10FFFF || (value >= 0xD800 && value <= 
 return value;
 }
 
-Lexer::Lexer(std::string_view source) : source_(source) {}
+Lexer::Lexer(std::string_view source, std::string sourcePath) : source_(source), sourcePath_(std::move(sourcePath)) {}
 
 std::vector<Token> Lexer::tokenize() const {
     std::vector<Token> tokens;
@@ -126,10 +194,11 @@ std::vector<Token> Lexer::tokenize() const {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
     };
     const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
-    constexpr std::array<std::string_view, 27> keywords = {
+    constexpr std::array<std::string_view, 28> keywords = {
         "bool", "true", "false", "int", "void", "mut", "const", "static",
         "auto", "var", "let", "function", "return", "if", "else", "while",
-        "capture", "namespace", "class", "struct", "enum", "public", "private", "friend", "foe", "nullptr", "ack"
+        "capture", "namespace", "class", "struct", "enum", "public", "private", "friend", "foe", "nullptr", "ack",
+        "import"
     };
     const auto is_whitespace = [](char c) {
         return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
@@ -157,6 +226,50 @@ std::vector<Token> Lexer::tokenize() const {
             continue;
         }
         TokenType type;
+        if ((c == 'c' || c == 'f') && pos + 1 < source_.size() && source_[pos + 1] == '"') {
+            TokenType stringType = String;
+            if (c == 'c') { stringType = CString; }
+            if (c == 'f') { stringType = FormatString; }
+            advance();
+            advance();
+            bool escaped = false;
+            while (pos < source_.size()) {
+                char current = source_[pos];
+                if (!escaped && current == '"') { break; }
+                if (!escaped && (current == '\n' || current == '\r')) {
+                    throw std::runtime_error("Unterminated string literal at " + std::to_string(start_line) + ":" + std::to_string(start_column));
+                }
+                if (!escaped && current == '\\') { escaped = true; }
+                else { escaped = false; }
+                advance();
+            }
+            if (pos == source_.size()) {
+                throw std::runtime_error("Unterminated string literal at " + std::to_string(start_line) + ":" + std::to_string(start_column));
+            }
+            advance();
+            tokens.push_back({stringType, source_.substr(start, pos - start), start_line, start_column});
+            continue;
+        }
+        if (c == '"') {
+            advance();
+            bool escaped = false;
+            while (pos < source_.size()) {
+                char current = source_[pos];
+                if (!escaped && current == '"') { break; }
+                if (!escaped && (current == '\n' || current == '\r')) {
+                    throw std::runtime_error("Unterminated string literal at " + std::to_string(start_line) + ":" + std::to_string(start_column));
+                }
+                if (!escaped && current == '\\') { escaped = true; }
+                else { escaped = false; }
+                advance();
+            }
+            if (pos == source_.size()) {
+                throw std::runtime_error("Unterminated string literal at " + std::to_string(start_line) + ":" + std::to_string(start_column));
+            }
+            advance();
+            tokens.push_back({String, source_.substr(start, pos - start), start_line, start_column});
+            continue;
+        }
         if (is_letter(c)) {
             do { advance(); } while (pos < source_.size() && (is_letter(source_[pos]) || is_digit(source_[pos])));
             std::string_view word(source_.data() + start, pos - start);
@@ -248,6 +361,7 @@ std::vector<Token> Lexer::tokenize() const {
         tokens.push_back({type, source_.substr(start, pos - start), start_line, start_column});
     }
     tokens.push_back({EndOfFile, "", line, column});
+    for (Token& token : tokens) { token.sourcePath = sourcePath_; }
     return tokens;
 }
 

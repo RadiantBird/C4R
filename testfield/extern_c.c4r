@@ -1,0 +1,7 @@
+import <standard.c4r>;
+import <standard.c4r>;
+
+int main() {
+    puts(c"Hello from C ABI");
+    return 0;
+}

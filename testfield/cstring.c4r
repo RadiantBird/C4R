@@ -1,0 +1,5 @@
+Array<uint8, 6> c = c"Hello";
+if (c[5] == 0) {
+    return c[0];
+}
+return 0;

@@ -1,0 +1,3 @@
+import <import_helper.c4r>;
+import <import_helper.c4r>;
+return importedValue();

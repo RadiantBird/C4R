@@ -1,0 +1,8 @@
+List<int> make() {
+    mut List<int> values;
+    values.push(42);
+    return values;
+}
+
+List<int> values = make();
+return values[0];

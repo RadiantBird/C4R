@@ -1,0 +1,6 @@
+mut List<int> values;
+values.push(4);
+values.push(2);
+int first = values[0];
+int last = values.pop();
+return first + last + values.size();

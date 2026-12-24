@@ -79,6 +79,7 @@ struct TypeInfo {
     bool pointeeMutable = false;
     bool qualifiedMutable = false;
     std::size_t length = 0;
+    bool isList = false;
     bool isVoid = false;
     bool isFunction = false;
     bool isBool = false;

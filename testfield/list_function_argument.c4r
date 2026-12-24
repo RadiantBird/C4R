@@ -1,0 +1,7 @@
+T first<T>(List<T> values) {
+    return values[0];
+}
+
+mut List<int> values;
+values.push(42);
+return first(values);

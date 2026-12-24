@@ -9,6 +9,7 @@ namespace c4r {
 
 enum class NodeType {
     Program,
+    ImportDeclaration,
     NamespaceDefinition,
     ClassDefinition,
     StructDefinition,
@@ -40,6 +41,10 @@ enum class NodeType {
     IntegerLiteral,
     FloatingLiteral,
     CharacterLiteral,
+    StringLiteral,
+    CStringLiteral,
+    FormatStringLiteral,
+    StringSegment,
     BooleanLiteral,
     NullLiteral,
     DeclarationGroup,
@@ -61,6 +66,7 @@ struct ASTNode {
     std::vector<Token> qualifiers;
     AccessLevel access = AccessLevel::Default;
     bool functionEnum = false;
+    bool externalC = false;
     std::unique_ptr<ASTNode> receiver;
 };
 

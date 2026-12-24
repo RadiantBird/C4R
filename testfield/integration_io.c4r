@@ -1,0 +1,9 @@
+string world() {
+    return "world";
+}
+
+print(f"Hello {world}!\n");
+"Hello world!\n";
+int x = input("x = ?: ");
+print(x);
+return 0;

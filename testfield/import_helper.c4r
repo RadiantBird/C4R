@@ -1,0 +1,3 @@
+int importedValue() {
+    return 42;
+}

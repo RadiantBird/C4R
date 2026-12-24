@@ -4,35 +4,23 @@
 #include <optional>
 #include <string>
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-
 namespace c4r {
 
 class Backend {
 public:
+    explicit Backend(std::filesystem::path compilerPath = {});
     void compile(const std::string& ir, const std::filesystem::path& irPath,
                  const std::filesystem::path& executablePath,
                  const std::optional<std::filesystem::path>& sourcePath = std::nullopt) const;
 
 private:
-    struct Handle {
-        HANDLE value;
-        ~Handle();
-    };
+    std::filesystem::path compilerPath_;
 
-    struct TemporaryFile {
-        std::filesystem::path path;
-        ~TemporaryFile();
-    };
-
-    static std::filesystem::path clangPath();
-
+    std::filesystem::path clangPath() const;
+    std::filesystem::path runtimePath() const;
+    static std::filesystem::path searchAncestors(const std::filesystem::path& start,
+                                                 const std::filesystem::path& relative);
     static bool sameFile(const std::filesystem::path& first, const std::filesystem::path& second);
-
-    static std::wstring quote(const std::wstring& argument);
 };
 
 } // namespace c4r

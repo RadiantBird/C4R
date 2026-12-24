@@ -1,0 +1,3 @@
+string name = input("Name: ");
+print(name);
+return 0;

@@ -1,0 +1,5 @@
+mut List<int> inner;
+inner.push(42);
+mut List<List<int>> outer;
+outer.push(inner);
+return outer[0][0];

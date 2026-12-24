@@ -67,6 +67,7 @@ if (type.declaration) {
     return type.userName;
 }
 if (type.element) {
+    if (type.isList) { return "List<" + identity(*type.element) + ">"; }
     return "Array<" + identity(*type.element) + "," + std::to_string(type.length) + ">";
 }
 if (!type.parameterName.empty()) {

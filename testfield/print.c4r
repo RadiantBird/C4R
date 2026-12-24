@@ -1,0 +1,5 @@
+print("Hello, world!\n");
+print(42);
+print(3.141592);
+print(true);
+return 0;

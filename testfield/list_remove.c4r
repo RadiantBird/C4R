@@ -1,0 +1,6 @@
+mut List<int> values;
+values.push(10);
+values.push(20);
+values.push(30);
+values.remove(1);
+return values[0] + values[1] + values.capacity();

@@ -1,15 +1,18 @@
 #pragma once
 
 #include "AST.hpp"
+#include <string>
 #include <vector>
 
 namespace c4r {
 
 class Parser {
 public:
-    explicit Parser(std::vector<Token> tokens);
+    explicit Parser(std::vector<Token> tokens, std::vector<std::string> visibleTypeNames = {});
 
     std::unique_ptr<ASTNode> parse();
+    static std::unique_ptr<ASTNode> parseEmbeddedExpression(std::string source);
+    static std::vector<std::string> importedPaths(const std::vector<Token>& tokens);
 
 private:
     std::vector<Token> tokens_;
@@ -25,6 +28,7 @@ private:
 
     Token consume(TokenType type, std::string_view text, const std::string& message);
 
+    std::unique_ptr<ASTNode> parseImport();
     std::unique_ptr<ASTNode> parseStatement();
     std::unique_ptr<ASTNode> parseNamespaceMember();
     std::unique_ptr<ASTNode> parseNamespace();
@@ -42,7 +46,7 @@ private:
 
     std::unique_ptr<ASTNode> parseDeclaration(bool field = false);
 
-    std::unique_ptr<ASTNode> parseFunction(std::shared_ptr<TypeInfo> type, const Token& name, NodeType kind);
+    std::unique_ptr<ASTNode> parseFunction(std::shared_ptr<TypeInfo> type, const Token& name, NodeType kind, bool externalC = false);
 
     std::shared_ptr<TypeInfo> parseType();
     std::shared_ptr<TypeInfo> parseTypeAtom();

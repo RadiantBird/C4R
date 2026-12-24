@@ -12,10 +12,11 @@ namespace c4r {
 
 class Assembler {
 public:
-    std::string assemble(const ASTNode& program);
+    std::string assemble(const ASTNode& entry, const std::vector<const ASTNode*>& modules);
 
 private:
-    std::string assemblePass(const ASTNode& program);
+    std::string assemblePass(const ASTNode& entry, const std::vector<const ASTNode*>& modules);
+    std::string runtimeDeclarations(std::unordered_set<std::string>& declared) const;
 
     using ValueType = ScalarKind;
     enum class Origin { Unknown, Local, Parameter, External };
@@ -69,6 +70,7 @@ private:
     };
     std::ostringstream output_;
     std::ostringstream allocations_;
+    std::ostringstream literalGlobals_;
     std::vector<std::unordered_map<std::string, Variable>> scopes_;
     std::vector<ValueScope> values_;
     SymbolTable symbols_;
@@ -121,6 +123,7 @@ private:
     std::size_t nextLocalFunction_ = 0;
     std::size_t nextRegister_ = 0;
     std::size_t nextBlock_ = 0;
+    std::size_t nextStringLiteral_ = 0;
     std::string currentBlock_;
     bool terminated_ = false;
     bool needsTrap_ = false;
@@ -144,7 +147,7 @@ private:
 
     using Type = std::shared_ptr<TypeInfo>;
     using Substitutions = std::unordered_map<std::string, Type>;
-    void registerDeclarations(const ASTNode& node, NamespaceScope& scope, bool explicitMain);
+    void registerDeclarations(const ASTNode& node, NamespaceScope& scope, bool registerRootVariables);
     void registerType(const ASTNode& node, NamespaceScope& scope);
     void resolveTypes(const ASTNode& node, NamespaceScope& scope, std::unordered_set<std::string> parameters);
     void resolveType(Type type, NamespaceScope& scope, const std::unordered_set<std::string>& parameters, const Token& token);
@@ -210,6 +213,7 @@ private:
     static ValueType valueType(const TypeInfo& type);
     static std::string scalarType(ValueType type);
     std::string llvmType(const TypeInfo& type) const;
+    std::size_t typeSize(const TypeInfo& type) const;
     struct ElementAddress {
         std::shared_ptr<TypeInfo> type;
         std::string address;
@@ -240,6 +244,9 @@ private:
     Value numericLiteral(const Token& token, std::optional<ValueType> expected, bool negative = false);
     std::optional<ValueType> numericHint(const ASTNode& node) const;
     Value emitExpression(const ASTNode& node, std::optional<ValueType> expected = std::nullopt);
+    void emitPrintValue(const ASTNode& node);
+    Value emitInput(const ASTNode& node, std::optional<ValueType> expected);
+    std::string addStringLiteral(const std::string& value);
     Value checkedArithmetic(const Token& token, const std::string& operation, const Value& left, const Value& right);
 
     bool canWiden(ValueType from, ValueType to) const;

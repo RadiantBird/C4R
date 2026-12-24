@@ -1,16 +1,14 @@
 #include "Assembler.hpp"
 #include "Backend.hpp"
-#include "Lexer.hpp"
-#include "Parser.hpp"
+#include "ModuleLoader.hpp"
 
-#include <array>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 int main(int argc, char* argv[]) {
     try {
@@ -41,21 +39,17 @@ int main(int argc, char* argv[]) {
         if (!std::filesystem::is_regular_file(inputPath)) {
             throw std::runtime_error("Input file does not exist or is not a regular file");
         }
-        std::ifstream input(inputPath, std::ios::binary);
-        if (!input) {
-            throw std::runtime_error("Could not open input file");
+        std::filesystem::path compilerPath;
+        if (argc > 0) {
+            compilerPath = argv[0];
         }
-        std::string source;
-        std::array<char, 4096> buffer;
-        while (input.read(buffer.data(), buffer.size()) || input.gcount() > 0) {
-            source.append(buffer.data(), static_cast<std::size_t>(input.gcount()));
+        c4r::ModuleLoader moduleLoader(compilerPath);
+        auto compilation = moduleLoader.load(inputPath);
+        std::vector<const c4r::ASTNode*> modules;
+        modules.reserve(compilation.modules.size());
+        for (const auto& module : compilation.modules) {
+            modules.push_back(module.get());
         }
-        if (input.bad() || !input.eof()) {
-            throw std::runtime_error("Could not read input file");
-        }
-        c4r::Lexer lexer(source);
-        c4r::Parser parser(lexer.tokenize());
-        auto program = parser.parse();
         c4r::Assembler assembler;
         struct TemporaryIR {
             std::filesystem::path directory;
@@ -82,8 +76,9 @@ int main(int argc, char* argv[]) {
         if (temporaryIR.directory.empty()) {
             throw std::runtime_error("Could not create temporary directory");
         }
-        c4r::Backend backend;
-        backend.compile(assembler.assemble(*program), temporaryIR.directory / "output.ll", executablePath, inputPath);
+        c4r::Backend backend(compilerPath);
+        backend.compile(assembler.assemble(*compilation.modules[compilation.entry], modules),
+                        temporaryIR.directory / "output.ll", executablePath, inputPath);
     }
     catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -11,6 +11,9 @@ enum TokenType {
     Integer,
     Floating,
     Character,
+    String,
+    CString,
+    FormatString,
     Operator,
     Punctuation,
     ScopeResolution,
@@ -22,6 +25,7 @@ struct Token {
     std::string text;
     std::size_t line;
     std::size_t column;
+    std::string sourcePath;
 };
 
 } // namespace c4r

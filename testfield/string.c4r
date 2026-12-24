@@ -1,0 +1,7 @@
+string world() {
+    return "world";
+}
+
+string greeting = f"Hello {world}!\n";
+print(greeting);
+return 42;

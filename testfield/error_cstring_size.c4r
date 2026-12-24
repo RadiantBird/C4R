@@ -1,0 +1,2 @@
+Array<uint8, 5> c = c"Hello";
+return 0;

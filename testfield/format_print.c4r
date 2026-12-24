@@ -1,0 +1,5 @@
+int a = 10;
+int b = 20;
+"Hello, world!\n";
+print(f"{a} + {b} = {a + b}\n");
+return 0;
