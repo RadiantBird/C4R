@@ -2,6 +2,7 @@
 
 #include "Lexer.hpp"
 #include "Parser.hpp"
+#include "PreProcessor.hpp"
 
 #include <cstdlib>
 #include <fstream>
@@ -49,7 +50,9 @@ void ModuleLoader::discover(const std::filesystem::path& path) {
 
     SourceFile file;
     file.path = canonical;
-    Lexer lexer(readSource(canonical), canonical.string());
+    PreProcessor preprocessor;
+    const std::string source = preprocessor.process(readSource(canonical), canonical.string());
+    Lexer lexer(source, canonical.string());
     file.tokens = lexer.tokenize();
     collectTypeNames(file.tokens, typeNames_);
     file.imports = Parser::importedPaths(file.tokens);
